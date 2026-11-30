@@ -18,6 +18,7 @@ from .lighting import (
     LightingConditionedTransformer,
     LightingSchema,
     LightingTokenEncoder,
+    SCHEMA_VERSION,
     make_text_free_condition,
 )
 
@@ -541,6 +542,7 @@ def main() -> None:
             (Path(path) / "lighting_config.json").write_text(
                 json.dumps(
                     {
+                        "schema_version": SCHEMA_VERSION,
                         "schema_names": list(schema.names),
                         "max_lights": schema.max_lights,
                         "context_dim": context_dim,
@@ -599,6 +601,7 @@ def main() -> None:
             raise FileNotFoundError(f"checkpoint has no lighting metadata: {metadata_path}")
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         expected_metadata = {
+            "schema_version": SCHEMA_VERSION,
             "schema_names": list(schema.names),
             "max_lights": schema.max_lights,
             "context_dim": context_dim,

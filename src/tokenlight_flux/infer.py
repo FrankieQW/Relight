@@ -18,6 +18,7 @@ from .lighting import (
     LightingSchema,
     LightingTokenEncoder,
     PackedLighting,
+    SCHEMA_VERSION,
     make_text_free_condition,
 )
 
@@ -62,16 +63,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="ambient_scale",
     )
     parser.add_argument("--ambient-scale", type=float)
-    parser.add_argument("--source-diffuse", type=float)
-    parser.add_argument("--target-diffuse", type=float)
+    parser.add_argument(
+        "--fill-strength",
+        type=float,
+        help="multiplier of the selected band's full fill for global_diffuse "
+        "(1.0 = the rendered pass)",
+    )
+    parser.add_argument(
+        "--fill-index",
+        type=int,
+        help="diffuse/spread_* index for global_diffuse (1..5)",
+    )
     parser.add_argument(
         "--light",
         action="append",
-        help="Repeatable x,y,z,r,g,b,intensity,softness specification for add_light",
+        help="Repeatable x,y,z,r,g,b,intensity specification for add_light",
     )
     parser.add_argument("--fixture-rgb", help="r,g,b for in_scene_light")
     parser.add_argument("--fixture-intensity", type=float)
-    parser.add_argument("--fixture-transition", type=float)
     parser.add_argument("--fixture-mask", help="fixture mask PNG for in_scene_light")
     parser.add_argument("--steps", type=int)
     parser.add_argument("--guidance-scale", type=float)
@@ -96,30 +105,35 @@ def structured_control(args: argparse.Namespace) -> dict[str, object]:
             raise ValueError("ambient_scale requires --ambient-scale")
         control: dict[str, object] = {"scale": float(args.ambient_scale)}
     elif args.task == "global_diffuse":
-        if args.source_diffuse is None or args.target_diffuse is None:
-            raise ValueError("global_diffuse requires --source-diffuse and --target-diffuse")
+        if args.fill_strength is None or args.fill_index is None:
+            raise ValueError("global_diffuse requires --fill-strength and --fill-index")
+        fill_index = int(args.fill_index)
+        if not 1 <= fill_index <= 5:
+            raise ValueError(
+                "--fill-index must be one of the trained bands 1..5 "
+                "(0 is the empty placeholder the dataset skips)"
+            )
         control = {
-            "source_level": float(args.source_diffuse),
-            "target_level": float(args.target_diffuse),
-            "delta": float(args.target_diffuse - args.source_diffuse),
+            "fill_strength": float(args.fill_strength),
+            "fill_index": fill_index,
         }
     elif args.task == "add_light":
         if not args.light:
             raise ValueError("add_light requires at least one --light")
         lights = []
         for value in args.light:
-            x, y, z, r, g, b, intensity, softness = comma_floats(value, 8, "--light")
+            x, y, z, r, g, b, intensity = comma_floats(value, 7, "--light")
             lights.append(
                 {
                     "x": x, "y": y, "z": z, "r": r, "g": g, "b": b,
-                    "intensity": intensity, "softness": softness,
+                    "intensity": intensity,
                 }
             )
         control = {"lights": lights}
     else:
-        if args.fixture_rgb is None or args.fixture_intensity is None or args.fixture_transition is None:
+        if args.fixture_rgb is None or args.fixture_intensity is None:
             raise ValueError(
-                "in_scene_light requires --fixture-rgb, --fixture-intensity, and --fixture-transition"
+                "in_scene_light requires --fixture-rgb and --fixture-intensity"
             )
         r, g, b = comma_floats(args.fixture_rgb, 3, "--fixture-rgb")
         control = {
@@ -127,7 +141,6 @@ def structured_control(args: argparse.Namespace) -> dict[str, object]:
             "g": g,
             "b": b,
             "intensity": float(args.fixture_intensity),
-            "transition": float(args.fixture_transition),
         }
     return control
 
@@ -164,6 +177,12 @@ def load_tokenlight_runtime(
     if lighting_metadata.get("text_conditioning") is not False:
         raise RuntimeError("checkpoint is not marked as text-free TokenLight conditioning")
     schema = LightingSchema(int(config["model"]["max_lights"]))
+    checkpoint_version = int(lighting_metadata.get("schema_version", 0))
+    if checkpoint_version != SCHEMA_VERSION:
+        raise RuntimeError(
+            "lighting schema version mismatch: "
+            f"checkpoint={checkpoint_version}, code={SCHEMA_VERSION}; retrain the LoRA"
+        )
     if list(schema.names) != list(lighting_metadata["schema_names"]):
         raise RuntimeError("lighting schema in checkpoint does not match the current configuration")
     context_dim = int(pipeline.transformer.config.joint_attention_dim)

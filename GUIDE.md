@@ -103,10 +103,15 @@ FLUX.1-Kontext-dev 使用其模型页面声明的非商业许可；模型产物�
 
 ```text
 ambient_scale  = dark + (ambient - dark) * scale
-global_diffuse = ambient + diffuse_component - dark
-add_light      = ambient + max(point_component - dark, 0) * color * intensity
-in_scene_light = ambient + max(fixture_on - dark, 0) * color * intensity * transition
+global_diffuse = ambient + max(diffuse_k - dark, 0) * fill_strength
+add_light      = ambient + max(point_component - dark, 0) * chroma * intensity
+in_scene_light = ambient + max(fixture_on - dark, 0) * chroma * intensity
 ```
+
+其中 `chroma = color / max(color)`（色品，最大通道恒为 1，亮度只由 `intensity`
+承担）。`diffuse_k` 是由 `fill_index` 选中的补光档位，`fill_strength` 是该档整档渲染
+的倍数（`1.0` = 原样整档，`0.15` = 该档的 15%），因此不依赖 manifest 里 `level`
+的语义，图像 target 与 AIN irradiance target 也用同一个乘数。
 
 随后执行 exposure、Reinhard tone mapping、中心裁剪和缩放，输入 VAE 的范围为 `[-1,1]`。
 同一个 `(split, index)` 总是使用同一 seed，因而得到同一 source/target/control。
@@ -139,14 +144,15 @@ CONFIG_FILE=configs/train.yaml bash scripts/precompose.sh --split train,validati
 
 ## 5. Lighting token 结构
 
-`model.max_lights=3` 时共有 34 个 scalar tokens：
+`model.max_lights=3` 时共有 31 个 scalar tokens：
 
 ```text
 ambient                                      1
 global_diffuse                               1
-3 × (slot_valid + xyz + rgb + intensity + softness) 27
-in_scene (rgb + intensity + transition)      5
-总计                                         34
+fill_radius                                  1
+3 × (slot_valid + xyz + rgb + intensity)    24
+in_scene (rgb + intensity)                   4
+总计                                        31
 ```
 
 每个 scalar token 包含：
@@ -198,7 +204,7 @@ pip install -e .
 - 960×960；
 - BF16；
 - FLUX LoRA rank/alpha = 16/16；
-- 34 个 lighting tokens；
+- 31 个 lighting tokens；
 - 每个 scalar 使用 32 个 Fourier frequencies；
 - LightingTokenEncoder hidden dimension = 512，再投影到 FLUX context dimension；
 - 每卡 micro batch = 1；
@@ -429,13 +435,16 @@ bash scripts/infer.sh \
   --source /path/to/source.exr \
   --output /path/to/result.png \
   --task global_diffuse \
-  --source-diffuse 0.2 \
-  --target-diffuse 1.0
+  --fill-strength 1.0 \
+  --fill-index 4
 ```
+
+`--fill-index` 是 `diffuse/spread_*` 的档位（1~5），决定补光的软硬与形状；
+`--fill-strength` 是该档整档补光的倍数（`1.0` = 原样整档，`0.15` = 该档的 15%）。
 
 ### Add light
 
-一个 `--light` 的顺序是 `x,y,z,r,g,b,intensity,softness`：
+一个 `--light` 的顺序是 `x,y,z,r,g,b,intensity`：
 
 ```bash
 bash scripts/infer.sh \
@@ -443,8 +452,10 @@ bash scripts/infer.sh \
   --source /path/to/source.exr \
   --output /path/to/result.png \
   --task add_light \
-  --light '0.2,-0.1,0.8,1.0,0.7,0.4,1.2,0.1'
+  --light '0.2,-0.1,0.8,1.0,0.7,0.4,1.2'
 ```
+
+`r,g,b` 是色品（最大通道恒为 1），亮度全部由 `intensity` 控制。
 
 ### In-scene light
 
@@ -456,8 +467,7 @@ bash scripts/infer.sh \
   --task in_scene_light \
   --fixture-mask /path/to/fixture_000_mask.png \
   --fixture-rgb '1.0,0.8,0.5' \
-  --fixture-intensity 1.0 \
-  --fixture-transition 1.0
+  --fixture-intensity 1.0
 ```
 
 推理只接收任务类型及对应的结构化数值参数。输出旁会生成 `.png.json`，记录 control、

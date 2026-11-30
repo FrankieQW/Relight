@@ -69,10 +69,10 @@ class TokenLightKontextDataset(Dataset):
         )
         self.schema = LightingSchema(self.max_lights)
         self.ambient_range = _range(config, "ambient_scale")
+        self.fill_strength_range = _range(config, "fill_strength")
         self.color_range = _range(config, "light_color")
         self.intensity_range = _range(config, "light_intensity")
         self.fixture_intensity_range = _range(config, "fixture_intensity")
-        self.fixture_transition_range = _range(config, "fixture_transition")
         composed_root = config["paths"].get("composed_output_root")
         # Separate exports when sampling settings or the manifest change.
         provenance = {
@@ -114,6 +114,10 @@ class TokenLightKontextDataset(Dataset):
         ambient = self._read_linear(scene["ambient"])
         dark = self._read_linear(scene["dark"]) if scene.get("dark") else np.zeros_like(ambient)
         source, target, control = self._compose(scene, task, ambient, dark, rng)
+        if float(target.min()) < 0.0:
+            raise ValueError(
+                f"composed target has negative radiance: task={task}, scene={scene.get('id')}"
+            )
         intrinsic: dict[str, np.ndarray] = {}
         has_intrinsic = False
         if self.intrinsics_enabled:
@@ -316,46 +320,56 @@ class TokenLightKontextDataset(Dataset):
             return ambient, dark + (ambient - dark) * scale, {"scale": scale}
 
         if task == "global_diffuse":
-            source_index, target_index = rng.choice(len(scene["diffuse"]), size=2, replace=False)
-            source_component = scene["diffuse"][int(source_index)]
-            target_component = scene["diffuse"][int(target_index)]
-            source = ambient + self._read_linear(source_component["path"]) - dark
-            target = ambient + self._read_linear(target_component["path"]) - dark
-            source_level = float(source_component["level"])
-            target_level = float(target_component["level"])
-            return source, target, {
-                "source_level": source_level,
-                "target_level": target_level,
-                "delta": target_level - source_level,
-                # AIN irradiance must be rebuilt from the components that actually
-                # took part in this composition.
-                "source_index": int(source_index),
-                "target_index": int(target_index),
+            # Source is always the original ambient render. ``fill_strength`` is
+            # a multiplier of the selected band's full rendered contribution:
+            # 1.0 reproduces that pass exactly and 0.15 uses 15% of it.
+            # level == 0 entries are empty placeholders, skip them.
+            choices = [i for i, c in enumerate(scene["diffuse"]) if float(c.get("level", 0.0)) > 1e-6]
+            if not choices:
+                raise ValueError(f"scene has no usable diffuse component: {scene.get('id')}")
+            index = int(rng.choice(choices))
+            component = scene["diffuse"][index]
+            delta = np.maximum(self._read_linear(component["path"]) - dark, 0.0)
+            if float(delta.max()) <= 1e-8:
+                raise ValueError(f"degenerate fill pass (no visible fill): {component['path']}")
+            strength = float(rng.uniform(*self.fill_strength_range))
+            return ambient, ambient + delta * strength, {
+                "fill_strength": strength,
+                "fill_index": index,
             }
 
         if task == "add_light":
             component_count = min(len(scene["point_lights"]), self.max_lights)
             light_count = int(rng.integers(1, component_count + 1))
             selected = rng.choice(len(scene["point_lights"]), size=light_count, replace=False)
+            # Fix the slot order: the same set of lights must always produce the
+            # same token sequence, otherwise slot permutations are ambiguous.
+            ordered = sorted(
+                (int(index) for index in selected),
+                key=lambda index: float(scene["point_lights"][index]["camera_position"][0]),
+            )
+            scale = self._scene_scale(scene)
             target = ambient.copy()
             lights: list[dict[str, float]] = []
-            for component_index in selected:
-                component = scene["point_lights"][int(component_index)]
+            for component_index in ordered:
+                component = scene["point_lights"][component_index]
                 color = rng.uniform(*self.color_range, size=3).astype(np.float32)
+                # Chromaticity only: the brightest channel is pinned to 1, so
+                # ``intensity`` stays the single brightness knob.
+                color = color / float(color.max())
                 intensity = float(rng.uniform(*self.intensity_range))
                 contribution = np.maximum(self._read_linear(component["path"]) - dark, 0.0)
                 target += contribution * color[None, None, :] * intensity
                 position = component["camera_position"]
                 lights.append(
                     {
-                        "x": float(position[0]),
-                        "y": float(position[1]),
-                        "z": float(position[2]),
+                        "x": float(position[0]) / scale,
+                        "y": float(position[1]) / scale,
+                        "z": float(position[2]) / scale,
                         "r": float(color[0]),
                         "g": float(color[1]),
                         "b": float(color[2]),
                         "intensity": intensity,
-                        "softness": float(component.get("diffuse", 0.0)),
                         "component_index": int(component_index),
                     }
                 )
@@ -371,16 +385,16 @@ class TokenLightKontextDataset(Dataset):
             selection,
         )
         color = rng.uniform(*self.color_range, size=3).astype(np.float32)
+        # Chromaticity only: brightest channel pinned to 1.
+        color = color / float(color.max())
         intensity = float(rng.uniform(*self.fixture_intensity_range))
-        transition = float(rng.uniform(*self.fixture_transition_range))
         contribution = np.maximum(self._read_linear(fixture.get("path") or fixture.get("on")) - dark, 0.0)
-        target = ambient + contribution * color[None, None, :] * intensity * transition
+        target = ambient + contribution * color[None, None, :] * intensity
         return ambient, target, {
             "r": float(color[0]),
             "g": float(color[1]),
             "b": float(color[2]),
             "intensity": intensity,
-            "transition": transition,
             "fixture_mask": fixture.get("mask"),
             # Index into scene["in_scene_lights"], matching passes/irradiance naming.
             "fixture_index": fixture_index,
@@ -391,7 +405,7 @@ class TokenLightKontextDataset(Dataset):
         if task == "ambient_scale":
             return bool(scene.get("ambient"))
         if task == "global_diffuse":
-            return len(scene.get("diffuse", [])) >= 2
+            return any(float(c.get("level", 0.0)) > 1e-6 for c in scene.get("diffuse", []))
         if task == "add_light":
             return bool(scene.get("point_lights"))
         return bool(self._usable_fixtures(scene))
@@ -410,6 +424,13 @@ class TokenLightKontextDataset(Dataset):
     def _fixtures(scene: dict[str, Any]) -> list[dict[str, Any]]:
         return scene.get("in_scene_lights") or scene.get("fixtures") or []
 
+    @staticmethod
+    def _scene_scale(scene: dict[str, Any]) -> float:
+        """Reference asset size, so positions/radii are comparable across scenes."""
+        canonical = scene.get("canonical") or {}
+        value = float(canonical.get("asset_size", 1.0))
+        return value if value > 1e-6 else 1.0
+
     def _resolve(self, value: str | Path) -> Path:
         path = Path(value).expanduser()
         return path if path.is_absolute() else self.root / path
@@ -424,6 +445,11 @@ class TokenLightKontextDataset(Dataset):
             image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
             if image is None:
                 raise RuntimeError(f"cannot read linear image: {path}")
+            if not np.issubdtype(image.dtype, np.floating):
+                raise ValueError(
+                    "linear pass must be floating point (EXR/NPY); "
+                    f"got {image.dtype} for {path}"
+                )
             if image.ndim == 2:
                 image = np.repeat(image[..., None], 3, axis=2)
             image = cv2.cvtColor(image[..., :3], cv2.COLOR_BGR2RGB).astype(np.float32)
@@ -529,9 +555,15 @@ class TokenLightKontextDataset(Dataset):
             return e_ambient * float(control["scale"])
 
         if task == "global_diffuse":
-            target_index = int(control["target_index"])
-            component = scene["diffuse"][target_index]
-            return e_ambient + E_of(component, f"diffuse_{target_index:02d}")
+            index = int(control["fill_index"])
+            component = scene["diffuse"][index]
+            # Same multiplicative strength as the image path, so the AIN target
+            # and the supervised image describe the same composition.
+            return (
+                e_ambient
+                + E_of(component, f"diffuse_{index:02d}")
+                * float(control["fill_strength"])
+            )
 
         if task == "add_light":
             total = e_ambient.copy()
@@ -548,7 +580,7 @@ class TokenLightKontextDataset(Dataset):
         rgb = np.asarray([control["r"], control["g"], control["b"]], dtype=np.float32)
         return e_ambient + E_of(
             component, f"fixture_{int(control['fixture_index']):03d}"
-        ) * rgb[None, None, :] * float(control["intensity"]) * float(control["transition"])
+        ) * rgb[None, None, :] * float(control["intensity"])
 
     def _prepare_image(self, image: np.ndarray) -> np.ndarray:
         image = center_crop(np.maximum(image * self.exposure, 0.0))

@@ -31,10 +31,13 @@ data:
     in_scene_light: 0.25
   ranges:
     ambient_scale: [0.2, 1.5]
+    # Multiplier on the selected diffuse pass: 1.0 = the full rendered fill,
+    # 0.15 = 15% of it. ``fill_index`` selects the band; the same factor scales
+    # the image target and the AIN irradiance target.
+    fill_strength: [0.15, 1.2]
     light_color: [0.4, 1.0]
-    light_intensity: [0.3, 1.5]
-    fixture_intensity: [0.4, 1.5]
-    fixture_transition: [0.25, 1.0]
+    light_intensity: [0.2, 2.0]
+    fixture_intensity: [0.2, 2.0]
   intrinsics:
     enabled: true
     # true = error when a sample has no `passes` block (recommended for the
