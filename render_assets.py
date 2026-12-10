@@ -7,7 +7,7 @@ Blender with an internal JSON snapshot, so Blender does not need PyYAML.
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import defaultdict, deque
 import hashlib
 import json
 import math
@@ -17,6 +17,7 @@ from queue import Queue
 import random
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread
 import traceback
 
@@ -24,15 +25,75 @@ import traceback
 SUPPORTED_ASSETS = {".glb", ".gltf", ".fbx", ".obj", ".blend"}
 SUPPORTED_HDRIS = {".hdr", ".exr"}
 PROGRESS_PREFIX = "__TOKENLIGHT_PROGRESS__"
+POINT_LIGHT_SAMPLING = "directional_v2"
+AMBIENT_DIFFUSE_DEFINITION = "world_on_minus_world_off_split_denoise_v2"
 
 
 def parse_outer_args():
     parser = argparse.ArgumentParser(description="Render TokenLight components using the single config.yaml")
     parser.add_argument("--config", required=True)
-    return parser.parse_args()
+    parser.add_argument("--repair-list", type=Path, help="已确认异常的 scene ID，每行一个")
+    parser.add_argument("--repair-output", type=Path, help="存放定向重渲染结果的新目录")
+    parser.add_argument("--rerender-all", type=Path, metavar="NEW_DIR",
+                        help="按原 manifest 重渲染所有已收录视角到新目录")
+    args = parser.parse_args()
+    if args.rerender_all and (args.repair_list or args.repair_output):
+        parser.error("--rerender-all 需要单独使用")
+    if (args.repair_list is None) != (args.repair_output is None):
+        parser.error("--repair-list 和 --repair-output 需要一起使用")
+    return args
 
 
-def launch_blender(config_path: str) -> None:
+def auto_worker_threads(worker_count: int) -> int:
+    """Divide the job's CPU budget among the Blender workers."""
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    if allocation := os.environ.get("SLURM_CPUS_PER_TASK"):
+        if allocation.isdecimal() and int(allocation) > 0:
+            cpus = min(cpus, int(allocation))
+    root = Path("/sys/fs/cgroup")
+    try:
+        groups = Path("/proc/self/cgroup").read_text().splitlines()
+        relative = next((row[3:] for row in groups if row.startswith("0::")), "/")
+        group = root / relative.lstrip("/")
+        for directory in (group, *group.parents):
+            if directory != root and root not in directory.parents:
+                break
+            quota_file = directory / "cpu.max"
+            if quota_file.is_file():
+                quota, period = quota_file.read_text().split()
+                if quota != "max":
+                    cpus = min(cpus, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return max(1, cpus // worker_count)
+
+
+def selected_repair_jobs(list_path: Path | None, source_root: Path, assets: list[Path], asset_root: Path):
+    requested = set(list_path.read_text(encoding="utf-8").split()) if list_path is not None else None
+    if list_path is not None and not requested:
+        raise ValueError("待修复的 scene ID 清单为空")
+    indices = {asset.relative_to(asset_root).as_posix(): i for i, asset in enumerate(assets)}
+    jobs = {}
+    for split in ("train", "validation", "test"):
+        manifest = source_root / "manifests" / f"{split}.jsonl"
+        if not manifest.is_file():
+            raise FileNotFoundError(manifest)
+        for row in read_jsonl(manifest):
+            sid = row["id"]
+            if requested is None or sid in requested:
+                index = indices[row["asset"]]
+                view = int(sid.rsplit("_v", 1)[1])
+                if make_scene_id(assets[index], asset_root, view) != sid or sid in jobs:
+                    raise ValueError(f"原 manifest 中的场景标识冲突: {sid}")
+                jobs[sid] = (index, str(assets[index]), view, split)
+    if requested is not None and (missing := requested.difference(jobs)):
+        raise ValueError(f"原 manifest 中找不到这些 scene ID: {sorted(missing)}")
+    if not jobs:
+        raise ValueError("原 manifest 中没有待重渲染的视角")
+    return sorted(jobs.values())
+
+
+def launch_blender(config_path: str, repair_list: Path | None = None, repair_output: Path | None = None) -> None:
     import yaml
 
     source = Path(config_path).expanduser().resolve()
@@ -48,9 +109,17 @@ def launch_blender(config_path: str) -> None:
         }
     )
     output_root = Path(runtime["output_root"]).expanduser().resolve()
-    output_root.mkdir(parents=True, exist_ok=True)
-    snapshot = output_root / "render_config.snapshot.json"
-    snapshot.write_text(json.dumps(runtime, indent=2) + "\n", encoding="utf-8")
+    if repair_output is not None:
+        source_root = output_root
+        # Replay scene generation with the original settings, even if the current
+        # YAML has different sampling or lighting ranges.
+        original = json.loads((source_root / "render_config.snapshot.json").read_text(encoding="utf-8"))
+        output_root = repair_output.expanduser().resolve()
+        for key in ("asset_root", "hdri_root", "blender_executable", "gpu_ids", "workers_per_gpu", "threads_per_worker"):
+            if key in runtime:
+                original[key] = runtime[key]
+        runtime = original
+        runtime.update(output_root=str(output_root), repair_source=str(source_root))
     asset_root = Path(runtime["asset_root"]).expanduser().resolve()
     assets = scan_files(asset_root, SUPPORTED_ASSETS)
     limit = runtime.get("asset_limit")
@@ -64,113 +133,151 @@ def launch_blender(config_path: str) -> None:
     gpu_ids = [int(gpu_id) for gpu_id in gpu_ids]
     if len(set(gpu_ids)) != len(gpu_ids) or any(gpu_id < 0 for gpu_id in gpu_ids):
         raise ValueError("render.gpu_ids 必须包含互不重复的非负 GPU 编号")
+    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    gpu_devices = {gpu_id: str(gpu_id) for gpu_id in gpu_ids}
+    if visible_devices is not None and str(runtime["device"]).upper() == "GPU":
+        devices = [device.strip() for device in visible_devices.split(",") if device.strip()]
+        if any(gpu_id >= len(devices) for gpu_id in gpu_ids):
+            raise ValueError(
+                f"gpu_ids {gpu_ids} 超出 CUDA_VISIBLE_DEVICES={visible_devices!r} 的可见范围"
+            )
+        gpu_devices = {gpu_id: devices[gpu_id] for gpu_id in gpu_ids}
     workers_per_gpu = int(runtime.get("workers_per_gpu", 1))
     if workers_per_gpu < 1:
         raise ValueError("render.workers_per_gpu 必须大于等于 1")
-    worker_count = min(len(gpu_ids) * workers_per_gpu, len(assets))
+    if repair_output is not None:
+        jobs = selected_repair_jobs(repair_list, source_root, assets, asset_root)
+    else:
+        split_by_asset = assign_splits(assets, runtime)
+        jobs = [(index, str(asset), view, split_by_asset[asset])
+                for index, asset in enumerate(assets)
+                for view in range(int(runtime["views_per_asset"]))]
+    by_asset = defaultdict(list)
+    for job in jobs:
+        by_asset[job[1]].append(job)
+    if not by_asset:
+        raise ValueError("没有待渲染的视角")
+    worker_count = min(len(gpu_ids) * workers_per_gpu, len(by_asset))
     threads_per_worker = runtime.get("threads_per_worker", "auto")
-    if str(threads_per_worker).lower() != "auto" and int(threads_per_worker) < 1:
-        raise ValueError("render.threads_per_worker 必须为 auto 或大于等于 1 的整数")
+    if str(threads_per_worker).lower() == "auto":
+        threads_per_worker = auto_worker_threads(worker_count)
+    else:
+        threads_per_worker = int(threads_per_worker)
+        if threads_per_worker < 1:
+            raise ValueError("render.threads_per_worker 必须为 auto 或大于等于 1 的整数")
 
-    blender = str(runtime["blender_executable"])
-    processes = []
-    recent_output = {index: deque(maxlen=80) for index in range(worker_count)}
-    events: Queue = Queue()
-    for worker_index in range(worker_count):
-        gpu_id = gpu_ids[worker_index % len(gpu_ids)]
-        worker_runtime = {
-            **runtime,
-            "worker_index": worker_index,
-            "worker_count": worker_count,
-            "assigned_gpu_id": gpu_id,
-        }
-        worker_snapshot = output_root / f"render_config.worker_{worker_index:03d}.snapshot.json"
-        worker_snapshot.write_text(json.dumps(worker_runtime, indent=2) + "\n", encoding="utf-8")
-        command = [
-            blender, "--background", "--python", str(Path(__file__).resolve()), "--",
-            "--runtime-config", str(worker_snapshot),
-        ]
-        print(
-            f"启动 Blender worker {worker_index + 1}/{worker_count} (GPU {gpu_id}):",
-            " ".join(command),
-            flush=True,
-        )
-        worker_env = os.environ.copy()
-        worker_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-        process = subprocess.Popen(
-            command,
-            env=worker_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            errors="replace",
-        )
-        processes.append((command, process))
-        Thread(target=forward_output, args=(worker_index, process, events), daemon=True).start()
-
-    failures = 0
-    return_codes = {}
-    try:
-        from tqdm.auto import tqdm
-
-        progress = tqdm(
-            total=len(assets) * int(runtime["views_per_asset"]),
-            desc="render",
-            unit="scene",
-            dynamic_ncols=True,
-        )
-        while len(return_codes) < worker_count:
-            kind, worker_index, value = events.get()
-            if kind == "done":
-                return_codes[worker_index] = int(value)
-                continue
-            line = value
-            recent_output[worker_index].append(line.rstrip())
-            if not line.startswith(PROGRESS_PREFIX):
-                if line.startswith("Cycles GPU:") or "Cycles GPU 初始化失败" in line or line.startswith("Done:"):
-                    tqdm.write(f"[worker {worker_index}] {line.rstrip()}")
-                continue
-            event = json.loads(line[len(PROGRESS_PREFIX) :])
-            if event["event"] == "stage":
-                progress.set_postfix(worker=worker_index, scene=event["scene"], stage=event["stage"])
-            elif event["event"] == "advance":
-                if event.get("failed"):
-                    failures += 1
-                    tqdm.write(f"FAILED worker {worker_index} {event['scene']}: {event['error']}")
-                progress.update(1)
-                progress.set_postfix(
-                    worker=worker_index,
-                    scene=event["scene"],
-                    split=event["split"],
-                    failed=failures,
-                )
-    except KeyboardInterrupt:
-        for _, process in processes:
-            if process.poll() is None:
-                process.terminate()
-        for _, process in processes:
-            process.wait()
-        raise
-    finally:
-        if "progress" in locals():
-            progress.close()
-
-    failed_workers = [index for index, code in return_codes.items() if code]
-    if failed_workers:
-        for worker_index in failed_workers:
-            print(f"Blender worker {worker_index} 末尾输出：", flush=True)
-            for line in recent_output[worker_index]:
-                print(line, flush=True)
-        commands = [processes[index][0] for index in failed_workers]
-        raise RuntimeError(f"Blender worker 失败: {failed_workers}, commands={commands}")
+    output_root.mkdir(parents=True, exist_ok=repair_output is None)
+    snapshot = output_root / "render_config.snapshot.json"
+    snapshot.write_text(json.dumps(runtime, indent=2) + "\n", encoding="utf-8")
+    failures = run_asset_workers(runtime, output_root, by_asset, gpu_ids, gpu_devices,
+                                 worker_count, threads_per_worker)
     merge_worker_outputs(output_root, worker_count)
+    if repair_output is not None and failures:
+        raise RuntimeError(f"{failures} 个场景修复失败，详见 {output_root / 'render_errors.jsonl'}")
+
+
+def run_asset_workers(runtime, output_root, by_asset, gpu_ids, gpu_devices, worker_count, threads):
+    from tqdm.auto import tqdm
+
+    pending = iter(by_asset.values())
+    # New scenes sample the same sorted HDRI library; scan it once for the batch.
+    hdri_paths = []
+    if "repair_source" not in runtime and runtime.get("hdri_root"):
+        library = Path(runtime["hdri_root"]).expanduser()
+        hdri_paths = [str(path) for path in scan_files(library, SUPPORTED_HDRIS)]
+    processes = {}
+    events = Queue()
+    recent_output = [deque(maxlen=80) for _ in range(worker_count)]
+    totals = [defaultdict(list) for _ in range(worker_count)]
+    failures = 0
+    with TemporaryDirectory(prefix="render-asset-results-") as temporary, tqdm(
+        total=sum(map(len, by_asset.values())), desc="render", unit="scene", dynamic_ncols=True
+    ) as progress:
+        def start_next(slot):
+            batch = next(pending, None)
+            if batch is None:
+                return
+            gpu_id = gpu_ids[slot % len(gpu_ids)]
+            result_dir = Path(temporary) / str(batch[0][0])
+            worker_config = {
+                **runtime,
+                "threads_per_worker": threads,
+                "worker_index": slot,
+                "worker_count": worker_count,
+                "assigned_gpu_id": gpu_id,
+                "asset_jobs": batch,
+                "hdri_paths": hdri_paths,
+                "report_first_error": not totals[slot].get("render_errors"),
+            }
+            snapshot = output_root / f"render_config.worker_{slot:03d}.snapshot.json"
+            snapshot.write_text(json.dumps(worker_config, indent=2) + "\n", encoding="utf-8")
+            command = [str(runtime["blender_executable"]), "--background", "--threads", str(threads),
+                       "--python-exit-code", "1", "--python", str(Path(__file__).resolve()), "--",
+                       "--runtime-config", str(snapshot), "--result-dir", str(result_dir)]
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = gpu_devices[gpu_id]
+            for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+                env[key] = str(threads)
+            recent_output[slot].clear()
+            process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, bufsize=1, errors="replace")
+            processes[slot] = (process, batch, result_dir)
+            tqdm.write(f"Blender PID {process.pid} · GPU {gpu_id} · worker {slot} · {batch[0][1]} ({len(batch)} views)")
+            Thread(target=forward_output, args=(slot, process, events), daemon=True).start()
+
+        try:
+            for slot in range(worker_count):
+                start_next(slot)
+            while processes:
+                kind, slot, value = events.get()
+                if kind == "done":
+                    _, batch, result_dir = processes.pop(slot)
+                    if value:
+                        raise RuntimeError(f"Blender worker {slot} 失败 ({batch[0][1]}, code={value}):\n"
+                                           + "\n".join(recent_output[slot]))
+                    count = 0
+                    for name in ("train", "validation", "test", "render_errors"):
+                        path = result_dir / f"{name}.jsonl"
+                        if not path.is_file():
+                            raise FileNotFoundError(path)
+                        rows = read_jsonl(path)
+                        count += len(rows)
+                        totals[slot][name].extend(rows)
+                    if count != len(batch):
+                        raise RuntimeError(f"{batch[0][1]}: 收到 {count}/{len(batch)} 个视角结果")
+                    start_next(slot)
+                    continue
+                recent_output[slot].append(value.rstrip())
+                if not value.startswith(PROGRESS_PREFIX):
+                    if value.startswith("Cycles GPU:") or "Cycles GPU 初始化失败" in value:
+                        tqdm.write(f"[worker {slot}] {value.rstrip()}")
+                    continue
+                event = json.loads(value[len(PROGRESS_PREFIX):])
+                if event["event"] == "advance":
+                    if event.get("failed"):
+                        failures += 1
+                        tqdm.write(f"FAILED worker {slot} {event['scene']}: {event['error']}")
+                    progress.update(1)
+                progress.set_postfix(worker=slot, scene=event["scene"], stage=event.get("stage", "done"), failed=failures)
+        finally:
+            for process, _, _ in processes.values():
+                if process.poll() is None:
+                    process.terminate()
+            for process, _, _ in processes.values():
+                process.wait()
+
+    for slot, result in enumerate(totals):
+        directory = output_root / "render_workers" / f"worker_{slot:03d}"
+        for name, rows in result.items():
+            write_jsonl(directory / f"{name}.jsonl", rows)
+    return failures
 
 
 def forward_output(worker_index: int, process: subprocess.Popen, events: Queue) -> None:
     assert process.stdout is not None
-    for line in process.stdout:
-        events.put(("line", worker_index, line))
+    with process.stdout as stream:
+        for line in stream:
+            events.put(("line", worker_index, line))
     events.put(("done", worker_index, process.wait()))
 
 
@@ -206,17 +313,12 @@ def blender_main() -> None:
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtime-config", required=True)
+    parser.add_argument("--result-dir", type=Path)
     args = parser.parse_args(argv)
     config = json.loads(Path(args.runtime_config).read_text(encoding="utf-8"))
     asset_root = Path(config["asset_root"]).expanduser().resolve()
     output_root = Path(config["output_root"]).expanduser().resolve()
     configure_render(config)
-    assets = scan_files(asset_root, SUPPORTED_ASSETS)
-    limit = config.get("asset_limit")
-    if limit is not None:
-        assets = assets[: int(limit)]
-    if not assets:
-        raise RuntimeError(f"没有找到支持的 3D asset: {asset_root}")
     worker_index = int(config.get("worker_index", 0))
     worker_count = int(config.get("worker_count", 1))
     # Environment probe: answers Blender-version / API questions without a rerun.
@@ -240,61 +342,79 @@ def blender_main() -> None:
         )
     except Exception:
         pass
-    indexed_assets = [
-        (asset_index, asset_path)
-        for asset_index, asset_path in enumerate(assets)
-        if asset_index % worker_count == worker_index
-    ]
-    hdri_root = config.get("hdri_root")
-    hdri_paths = scan_files(Path(hdri_root).expanduser(), SUPPORTED_HDRIS) if hdri_root else []
-    split_by_asset = assign_splits(assets, config)
+    hdri_paths = [Path(path) for path in config.get("hdri_paths", [])]
+    if "hdri_paths" not in config and "repair_source" not in config and config.get("hdri_root"):
+        hdri_paths = scan_files(Path(config["hdri_root"]).expanduser(), SUPPORTED_HDRIS)
+    jobs = config.get("asset_jobs", config.get("repair_jobs"))
+    if jobs is None:
+        assets = scan_files(asset_root, SUPPORTED_ASSETS)
+        if config.get("asset_limit") is not None:
+            assets = assets[: int(config["asset_limit"])]
+        if not assets:
+            raise RuntimeError(f"没有找到支持的 3D asset: {asset_root}")
+        split_by_asset = assign_splits(assets, config)
+        jobs = [
+            (index, assets[index], view, split_by_asset[assets[index]])
+            for index in range(worker_index, len(assets), worker_count)
+            for view in range(int(config["views_per_asset"]))
+        ]
+    if len({job[1] for job in jobs}) > 1:
+        raise ValueError("一个 Blender 进程只接收一个物体。请用 bash data.sh 启动多物体任务。")
     rows = {"train": [], "validation": [], "test": []}
     errors = []
-    wrote_trace = False
+    wrote_trace = not config.get("report_first_error", True)
     seed = int(config["split_seed"])
-    for asset_index, asset_path in indexed_assets:
-        split = split_by_asset[asset_path]
-        for view_index in range(int(config["views_per_asset"])):
-            rng = random.Random(seed + asset_index * 1000 + view_index)
-            try:
-                metadata = render_scene(asset_path, asset_root, output_root, hdri_paths, view_index, config, rng)
-                rows[split].append(metadata)
-                emit_progress("advance", scene=metadata["id"], split=split, failed=False)
-            except Exception as error:
-                formatted = traceback.format_exc()
-                record = {
-                    "asset": str(asset_path),
-                    "view": view_index,
-                    "error": repr(error),
-                    "traceback": formatted,
-                }
-                errors.append(record)
-                if not wrote_trace:
-                    # One full traceback per worker: the parent only forwards
-                    # progress lines, so persist it next to the snapshots.
-                    wrote_trace = True
-                    try:
-                        trace_path = (
-                            output_root
-                            / f"render_first_error.worker_{worker_index:03d}.txt"
-                        )
-                        trace_path.write_text(
-                            f"asset: {asset_path}\nview: {view_index}\n\n{formatted}",
-                            encoding="utf-8",
-                        )
-                    except OSError:
-                        pass
-                    print(formatted, flush=True)
-                emit_progress(
-                    "advance",
-                    scene=f"{asset_path.name}:v{view_index:02d}",
-                    split=split,
-                    failed=True,
-                    error=repr(error),
-                )
-                if bool(config.get("fail_fast", False)):
-                    raise
-    worker_root = output_root / "render_workers" / f"worker_{worker_index:03d}"
+    for asset_index, path, view_index, split in jobs:
+        asset_path = Path(path)
+        rng = random.Random(seed + asset_index * 1000 + view_index)
+        try:
+            previous = None
+            if "repair_source" in config:
+                sid = make_scene_id(asset_path, asset_root, view_index)
+                source_path = Path(config["repair_source"]) / "components" / sid / "metadata.json"
+                previous = json.loads(source_path.read_text(encoding="utf-8"))
+            metadata = render_scene(asset_path, asset_root, output_root, hdri_paths, view_index, config, rng, previous)
+            if previous is not None:
+                for key in ("asset", "asset_scale", "hdri", "camera", "canonical", "point_lights", "in_scene_lights"):
+                    if metadata[key] != previous[key]:
+                        raise ValueError(f"{sid}: 重渲染的 {key} 与原标签不一致")
+            rows[split].append(metadata)
+            emit_progress("advance", scene=metadata["id"], split=split, failed=False)
+        except Exception as error:
+            formatted = traceback.format_exc()
+            record = {
+                "asset": str(asset_path),
+                "view": view_index,
+                "error": repr(error),
+                "traceback": formatted,
+            }
+            errors.append(record)
+            if not wrote_trace:
+                # One full traceback per worker: the parent only forwards
+                # progress lines, so persist it next to the snapshots.
+                wrote_trace = True
+                try:
+                    trace_path = (
+                        output_root
+                        / f"render_first_error.worker_{worker_index:03d}.txt"
+                    )
+                    trace_path.write_text(
+                        f"asset: {asset_path}\nview: {view_index}\n\n{formatted}",
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+                print(formatted, flush=True)
+            emit_progress(
+                "advance",
+                scene=f"{asset_path.name}:v{view_index:02d}",
+                split=split,
+                failed=True,
+                error=repr(error),
+            )
+            if bool(config.get("fail_fast", False)):
+                raise
+    worker_root = args.result_dir or (output_root / "render_workers" / f"worker_{worker_index:03d}")
     for split, split_rows in rows.items():
         write_jsonl(worker_root / f"{split}.jsonl", split_rows)
     write_jsonl(worker_root / "render_errors.jsonl", errors)
@@ -329,6 +449,12 @@ def assign_splits(assets: list[Path], config: dict) -> dict[Path, str]:
 
 
 def clear_scene() -> None:
+    # Release the Cycles session while its image datablocks are still alive.
+    # The next GLB import can reuse their addresses for different packed textures.
+    render = bpy.context.scene.render
+    if render.use_persistent_data:
+        render.use_persistent_data = False
+        render.use_persistent_data = True
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
     for collection in (
@@ -490,6 +616,9 @@ def configure_render(config: dict) -> None:
                 if not enabled_devices:
                     raise RuntimeError(f"没有找到 Cycles {compute_device_type} 设备")
                 scene.cycles.device = "GPU"
+                scene.cycles.denoising_use_gpu = scene.cycles.use_denoising and bool(
+                    config.get("denoising_use_gpu", False)
+                )
                 print(f"Cycles GPU: {', '.join(enabled_devices)}", flush=True)
             except Exception as error:
                 if bool(config.get("require_gpu", False)):
@@ -505,6 +634,7 @@ PASS_SOCKETS = {
     # the first available socket wins, so 4.2-4.5 all resolve.
     "albedo": ("Diffuse Color", "DiffCol"),
     "normal_world": ("Normal",),
+    "object_index": ("IndexOB", "Object Index"),
     "direct": ("Diffuse Direct", "DiffDir"),
     "indirect": ("Diffuse Indirect", "DiffInd"),
     "color": ("Diffuse Color", "DiffCol"),
@@ -573,7 +703,7 @@ def _render_layer_socket(layers, candidates):
     )
 
 
-def configure_passes(config: dict) -> None:
+def configure_passes() -> None:
     """Enable Cycles passes and build the compositor outputs that write them.
 
     Only ``CompositorNodeOutputFile`` is used, so the graph stays compatible
@@ -587,6 +717,7 @@ def configure_passes(config: dict) -> None:
     view_layer.use_pass_diffuse_direct = True
     view_layer.use_pass_diffuse_indirect = True
     view_layer.use_pass_normal = True
+    view_layer.use_pass_object_index = True
     tree, _source = _compositor_tree()
     if tree is None:
         raise RuntimeError("compositor node tree is unavailable")
@@ -797,17 +928,22 @@ def camera_intrinsics(camera) -> dict:
     down and ``Z`` the forward depth.  Blender's ``shift_x``/``shift_y`` move the
     frame instead of rotating the camera, so they offset the principal point.
     """
-    width = int(bpy.context.scene.render.resolution_x)
-    height = int(bpy.context.scene.render.resolution_y)
-    fx = (width * 0.5) / math.tan(float(camera.data.angle_x) * 0.5)
-    fy = (height * 0.5) / math.tan(float(camera.data.angle_y) * 0.5)
+    scene = bpy.context.scene
+    render = scene.render
+    width = render.resolution_x * render.resolution_percentage // 100
+    height = render.resolution_y * render.resolution_percentage // 100
+    frame = camera.data.view_frame(scene=scene)
+    left, right = sorted({corner.x / -corner.z for corner in frame})
+    bottom, top = sorted({corner.y / -corner.z for corner in frame})
+    fx = width / (right - left)
+    fy = height / (top - bottom)
     return {
         "width": width,
         "height": height,
         "fx": fx,
         "fy": fy,
-        "cx": width * 0.5 - width * float(camera.data.shift_x),
-        "cy": height * 0.5 + height * float(camera.data.shift_y),
+        "cx": -left * fx,
+        "cy": top * fy,
     }
 
 
@@ -1087,14 +1223,56 @@ def set_fixture_emission(material, color, strength: float) -> None:
 
 
 def create_fixtures(camera, target, config: dict, rng: random.Random) -> list[dict]:
+    from itertools import product
+
+    from bpy_extras.object_utils import world_to_camera_view
+
+    scene = bpy.context.scene
+    bpy.context.view_layer.update()
+    origin = camera.matrix_world.translation
+    rotation = camera.matrix_world.to_3x3()
+    radius = float(config["in_scene_fixture_size"])
+    corners = [rotation @ Vector(offset) * radius for offset in product((-1, 1), repeat=3)]
     fixtures = []
     ranges = config["in_scene_position_ranges"]
+
+    def clear_in_view(center, depsgraph):
+        if center.z <= radius:
+            return False
+        projected = [world_to_camera_view(scene, camera, center + corner) for corner in corners]
+        if any(
+            not (0 <= p.x <= 1 and 0 <= p.y <= 1 and camera.data.clip_start < p.z < camera.data.clip_end)
+            for p in projected
+        ):
+            return False
+        # Probe the projected sphere from the camera, including near its edge.
+        # Trace through the sphere volume to reject intersecting geometry too.
+        bounds = [(min(p[i] for p in projected), max(p[i] for p in projected)) for i in (0, 1)]
+        frame = camera.data.view_frame(scene=scene)
+        left, right = sorted({p.x / -p.z for p in frame})
+        bottom, top = sorted({p.y / -p.z for p in frame})
+        delta = center - origin
+        for i, j in product(range(13), repeat=2):
+            u = bounds[0][0] + (bounds[0][1] - bounds[0][0]) * i / 12
+            v = bounds[1][0] + (bounds[1][1] - bounds[1][0]) * j / 12
+            ray = (rotation @ Vector((left + (right - left) * u, bottom + (top - bottom) * v, -1))).normalized()
+            along = delta.dot(ray)
+            discriminant = radius ** 2 - (delta - along * ray).length_squared
+            if discriminant >= 0 and scene.ray_cast(depsgraph, origin, ray, distance=along + math.sqrt(discriminant))[0]:
+                return False
+        return True
+
     for index in range(int(config["in_scene_lights_per_scene"])):
-        canonical = [rng.uniform(*ranges[axis]) for axis in ("x", "y", "z")]
-        world_position = camera_to_world(camera, target, canonical)
-        mesh, material = add_fixture(
-            f"Fixture{index:03d}", world_position, float(config["in_scene_fixture_size"])
-        )
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        for _ in range(128):
+            canonical = [rng.uniform(*ranges[axis]) for axis in ("x", "y", "z")]
+            world_position = camera_to_world(camera, target, canonical)
+            if clear_in_view(world_position, depsgraph):
+                break
+        else:
+            raise ValueError(f"No fully visible in-scene fixture position for fixture {index} in configured ranges")
+        mesh, material = add_fixture(f"Fixture{index:03d}", world_position, radius)
+        bpy.context.view_layer.update()
         fixtures.append(
             {
                 "mesh": mesh,
@@ -1113,110 +1291,269 @@ def remove_light(light) -> None:
         bpy.data.lights.remove(data)
 
 
-def render_exr(
-    path: Path,
-    pass_dir: Path | None = None,
-    save: tuple[str, ...] = (),
-    *,
-    name: str | None = None,
-    eps: float = 1e-3,
-) -> dict[str, Path]:
-    """Render the combined image to ``path`` and optionally persist derived passes.
+def sample_point_lights(meshes, camera, config, rng, count):
+    """Sample directional point lights with clearance from scene surfaces."""
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils.bvhtree import BVHTree
 
-    When ``pass_dir`` is set and ``save`` is non-empty, the *same* Cycles render
-    also writes the raw diffuse passes, so ``irradiance`` is derived without a
-    second render.  Raw passes are deleted immediately; only the derived
-    products listed in ``save`` survive (``irradiance`` ->
-    ``<pass_dir>/irradiance/<name>.exr``).
-    """
+    def build_bvh(objects):
+        vertices, faces = [], []
+        for obj in objects:
+            evaluated = obj.evaluated_get(depsgraph)
+            mesh = evaluated.to_mesh()
+            try:
+                offset = len(vertices)
+                vertices.extend(evaluated.matrix_world @ v.co for v in mesh.vertices)
+                faces.extend(tuple(offset + i for i in face.vertices) for face in mesh.polygons)
+            finally:
+                evaluated.to_mesh_clear()
+        return BVHTree.FromPolygons(vertices, faces)
+
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    asset = build_bvh(meshes)
+    stage = build_bvh(obj for obj in bpy.context.scene.objects if obj.type == "MESH" and obj not in meshes)
+    low, high = world_bounds(meshes)
+    center, half = (high + low) * 0.5, (high - low) * 0.5
+    size = max(high - low)
+    up = Vector((0, 0, 1))
+    front = camera.location - center
+    front.z = 0
+    front.normalize()
+    right = up.cross(front)
+    axes = dict(front=front, back=-front, left=-right, right=right, top=up, bottom=-up)
+    radius_min, radius_max = config["point_light_radius_range"]
+    lights = []
+
+    def add_candidate(point, label, radius):
+        clearance = radius + 0.01 * size
+        if point.z < clearance or any(
+            tree.find_nearest(point, clearance)[0] is not None for tree in (asset, stage)
+        ):
+            return False
+        if any((point - previous).length < 0.06 * size for previous, _, _ in lights):
+            return False
+        lights.append((point, radius, label))
+        return True
+
+    def outside(direction, radius, distance):
+        support = min(half[i] / abs(direction[i]) for i in range(3) if abs(direction[i]) > 1e-8)
+        return center + direction * (support + radius + distance)
+
+    for distance_range in ((0.12, 0.27), (0.35, 0.65)):
+        for label, axis in axes.items():
+            for _ in range(64):
+                if len(lights) == count:
+                    return lights
+                radius = rng.uniform(radius_min, radius_max)
+                distance = size * rng.uniform(*distance_range)
+                direction = (axis + Vector(tuple(rng.uniform(-0.25, 0.25) for _ in range(3)))).normalized()
+                point = outside(direction, radius, distance)
+                if label == "bottom":
+                    point = Vector((center.x + rng.uniform(-0.8, 0.8) * half.x,
+                                    center.y + rng.uniform(-0.8, 0.8) * half.y, radius + distance))
+                    hit, normal, _, _ = asset.ray_cast(point, up)
+                    if point.z >= center.z or hit is None or normal.dot(up) > -0.25:
+                        continue
+                if add_candidate(point, label, radius):
+                    break
+
+    def lit_wall_visible(point, hit, normal):
+        to_camera = camera.location - hit
+        if normal.dot(to_camera) <= 0:
+            return False
+        projected = world_to_camera_view(bpy.context.scene, camera, hit)
+        if not (camera.data.clip_start <= projected.z <= camera.data.clip_end
+                and 0 <= projected.x <= 1 and 0 <= projected.y <= 1):
+            return False
+        # The asset ray from the light already reached this wall first.
+        # Check stage occlusion along that path, then visibility from the camera.
+        epsilon = size * 1e-5
+        to_wall = hit - point
+        if stage.ray_cast(point, to_wall.normalized(), to_wall.length - epsilon)[0] is not None:
+            return False
+        return all(
+            tree.ray_cast(camera.location, -to_camera.normalized(), to_camera.length - epsilon)[0] is None
+            for tree in (asset, stage)
+        )
+
+    interior_limit = len(lights) + min(2, max(0, count - 12))
+    for _ in range(512):
+        if len(lights) >= min(count, interior_limit):
+            break
+        point = center + Vector(tuple(rng.uniform(-0.9, 0.9) * value for value in half))
+        hits = [asset.ray_cast(point, axis, size) for axis in axes.values()]
+        walls = [(hit, normal) for hit, normal, _, _ in hits if hit is not None]
+        if len(walls) < 5 or any(normal.dot(point - hit) <= 0 for hit, normal in walls):
+            continue
+        if not any(lit_wall_visible(point, hit, normal) for hit, normal in walls):
+            continue
+        add_candidate(point, "interior", rng.uniform(radius_min, min(radius_max, radius_min + 0.04 * size)))
+
+    for _ in range(max(256, count * 32)):
+        if len(lights) == count:
+            return lights
+        direction = (front * rng.choice((-1, 1)) + right * rng.choice((-1, 1))
+                     + up * rng.uniform(0.3, 1.2)).normalized()
+        radius = rng.uniform(radius_min, radius_max)
+        add_candidate(outside(direction, radius, size * rng.uniform(0.15, 0.85)), "diagonal", radius)
+    raise RuntimeError(f"Only {len(lights)} collision-free point lights found for {count} requested")
+
+
+def render_exr(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if pass_dir is None or not save:
-        _mute_all_passes()
-        bpy.context.scene.render.filepath = str(path)
-        bpy.ops.render.render(write_still=True)
-        return {}
-    pass_dir = Path(pass_dir)
-    label = name or path.stem
-    raw_dir = pass_dir / "_raw" / label
-    raw = render_with_passes(raw_dir, ["color", "direct", "indirect"], combined_path=path)
-    saved: dict[str, Path] = {}
-    try:
-        if "irradiance" in save:
-            intrinsic = _load_intrinsic_module()
-            albedo = read_linear_image(raw["color"])
-            direct = read_linear_image(raw["direct"])
-            indirect = read_linear_image(raw["indirect"])
-            irradiance, _valid = intrinsic.derive_irradiance(
-                albedo, direct, indirect, eps=float(eps)
-            )
-            target = pass_dir / "irradiance" / f"{label}.exr"
-            save_linear_image(target, irradiance)
-            saved["irradiance"] = target
-    finally:
-        for leftover in raw_dir.glob("*.exr"):
-            leftover.unlink()
-        if raw_dir.is_dir():
-            for child in raw_dir.iterdir():
-                child.unlink()
-            raw_dir.rmdir()
-        raw_parent = raw_dir.parent
-        if raw_parent.is_dir() and not any(raw_parent.iterdir()):
-            raw_parent.rmdir()
-    return saved
+    _mute_all_passes()
+    bpy.context.scene.render.filepath = str(path)
+    bpy.ops.render.render(write_still=True)
 
 
-def render_fixture_mask(path: Path, fixture, material, background, mask_samples: int) -> None:
+def render_diffuse_passes(path: Path):
+    """Render Combined and return same-frame diffuse color, direct and indirect RGB."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    scene = bpy.context.scene
-    hidden = {obj: obj.hide_render for obj in bpy.data.objects if obj.type == "MESH"}
-    original_strength = background.inputs["Strength"].default_value
-    original_format = scene.render.image_settings.file_format
-    original_mode = scene.render.image_settings.color_mode
-    original_depth = scene.render.image_settings.color_depth
-    original_transparent = scene.render.film_transparent
-    original_samples = scene.cycles.samples if scene.render.engine == "CYCLES" else None
-    original_denoising = scene.cycles.use_denoising if scene.render.engine == "CYCLES" else None
+    keys = ("color", "direct", "indirect")
+    with TemporaryDirectory(prefix="_diffuse_", dir=path.parent) as raw_dir:
+        raw = render_with_passes(Path(raw_dir), keys, combined_path=path)
+        return tuple(read_linear_image(raw[key]) for key in keys)
+
+
+def denoise_diffuse_layers(layers, albedo, normal, directory, threads):
+    """Denoise linear RGB layers with shared guides in a temporary compositor scene."""
+    import numpy as np
+
+    window = bpy.context.window
+    original_scene = window.scene
+    scene = bpy.data.scenes.new("Diffuse layer denoising")
+    window.scene = scene
+    camera_data = bpy.data.cameras.new("Diffuse layer camera")
+    camera = bpy.data.objects.new("Diffuse layer camera", camera_data)
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    height, width = albedo.shape[:2]
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 1
+    scene.render.resolution_x = width
+    scene.render.resolution_y = height
+    scene.render.resolution_percentage = 100
+    scene.render.threads_mode = "AUTO" if str(threads).lower() == "auto" else "FIXED"
+    if scene.render.threads_mode == "FIXED":
+        scene.render.threads = int(threads)
+    images = []
     try:
-        for obj in hidden:
-            obj.hide_render = obj != fixture
-        background.inputs["Strength"].default_value = 0.0
-        set_fixture_emission(material, (1.0, 1.0, 1.0, 1.0), 1.0)
-        scene.render.image_settings.file_format = "PNG"
-        scene.render.image_settings.color_mode = "BW"
-        scene.render.image_settings.color_depth = "8"
-        scene.render.film_transparent = False
-        if scene.render.engine == "CYCLES":
-            scene.cycles.samples = mask_samples
-            scene.cycles.use_denoising = False
-        scene.render.filepath = str(path)
-        bpy.ops.render.render(write_still=True)
+        tree, _ = _compositor_tree()
+        tree.nodes.clear()
+        with TemporaryDirectory(prefix="diffuse_oidn_", dir=directory) as work:
+            work = Path(work)
+
+            def image_socket(name, value):
+                path = work / f"{name}.exr"
+                save_linear_image(path, value)
+                image = bpy.data.images.load(str(path))
+                images.append(image)
+                image.colorspace_settings.name = "Non-Color"
+                node = tree.nodes.new("CompositorNodeImage")
+                node.image = image
+                return node.outputs["Image"]
+
+            albedo_socket = image_socket("guide_albedo", albedo)
+            normal_socket = image_socket("guide_normal", normal)
+            for name, array in layers.items():
+                denoise = tree.nodes.new("CompositorNodeDenoise")
+                denoise.use_hdr = True
+                denoise.prefilter = "ACCURATE"
+                tree.links.new(image_socket(name, np.maximum(array, 0)), denoise.inputs["Image"])
+                tree.links.new(albedo_socket, denoise.inputs["Albedo"])
+                tree.links.new(normal_socket, denoise.inputs["Normal"])
+                output = tree.nodes.new("CompositorNodeOutputFile")
+                output.base_path = str(work)
+                output.format.file_format = "OPEN_EXR"
+                output.format.color_depth = "32"
+                output.format.color_mode = "RGB"
+                _set_file_output_prefix(output, f"clean_{name}_")
+                tree.links.new(denoise.outputs["Image"], output.inputs[0])
+            bpy.ops.render.render()
+            return {
+                name: np.maximum(read_linear_image(next(work.glob(f"clean_{name}_*.exr"))), 0)
+                for name in layers
+            }
     finally:
-        set_fixture_emission(material, (1.0, 1.0, 1.0, 1.0), 0.0)
-        background.inputs["Strength"].default_value = original_strength
-        scene.render.image_settings.file_format = original_format
-        scene.render.image_settings.color_mode = original_mode
-        scene.render.image_settings.color_depth = original_depth
-        scene.render.film_transparent = original_transparent
-        if scene.render.engine == "CYCLES":
-            scene.cycles.samples = original_samples
-            scene.cycles.use_denoising = original_denoising
-        for obj, was_hidden in hidden.items():
-            obj.hide_render = was_hidden
+        window.scene = original_scene
+        bpy.data.scenes.remove(scene)
+        bpy.data.objects.remove(camera, do_unlink=True)
+        bpy.data.cameras.remove(camera_data)
+        for image in images:
+            bpy.data.images.remove(image)
 
 
-def render_scene(asset_path, asset_root, output_root, hdris, view_index, config, rng):
+def irradiance_from_diffuse(diffuse, albedo, valid, eps):
+    import numpy as np
+
+    usable = valid & np.all(albedo >= eps, axis=2)
+    return np.divide(
+        diffuse, np.maximum(albedo, eps), out=np.zeros_like(diffuse), where=usable[..., None]
+    )
+
+
+def render_fixture_mask(path: Path, fixture, mask_samples: int) -> bool:
+    """Save the visible pixels of the fixture using the scene's object index pass."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original_index = fixture.pass_index
+    used_indices = {obj.pass_index for obj in bpy.context.scene.objects if obj != fixture}
+    # Integers through 2048 are exactly representable in the half-float EXR.
+    fixture_index = next(index for index in range(1, 2049) if index not in used_indices)
+    fixture.pass_index = fixture_index
+    try:
+        with TemporaryDirectory(prefix="_fixture_mask_", dir=path.parent) as raw_dir:
+            passes = render_with_passes(Path(raw_dir), ("object_index",), samples=mask_samples)
+            mask = read_linear_image(passes["object_index"])[..., 0] == fixture_index
+            if not mask.any():
+                return False
+            save_mask_image(path, mask)
+            return True
+    finally:
+        fixture.pass_index = original_index
+
+
+def restore_layout(previous):
+    c = previous["camera"]
+    bpy.ops.object.camera_add(location=c["location"], rotation=c["rotation_euler"])
+    camera = bpy.context.object
+    bpy.context.scene.camera = camera
+    camera.data.lens = c["focal_length"]
+    for key in ("sensor_fit", "sensor_width", "shift_x", "shift_y"):
+        setattr(camera.data, key, c[key])
+    fixtures = []
+    for index, light in enumerate(previous["in_scene_lights"]):
+        center = Vector(light["renderer_position"])
+        mesh, material = add_fixture(f"Fixture{index:03d}", center, light["fixture_size"])
+        fixtures.append(dict(mesh=mesh, material=material, world_position=center, position=light["position"]))
+    bpy.context.view_layer.update()
+    return camera, Vector(c["target"]), fixtures, Path(previous["hdri"]) if previous["hdri"] else None
+
+
+def render_scene(asset_path, asset_root, output_root, hdris, view_index, config, rng, previous=None):
     sid = make_scene_id(asset_path, asset_root, view_index)
     directory = output_root / "components" / sid
     metadata_path = directory / "metadata.json"
     if metadata_path.is_file() and not config["overwrite"]:
-        return json.loads(metadata_path.read_text(encoding="utf-8"))
+        existing = json.loads(metadata_path.read_text(encoding="utf-8"))
+        diffuse_path = existing.get("ambient_diffuse")
+        if (
+            existing.get("ambient_diffuse_definition") == AMBIENT_DIFFUSE_DEFINITION
+            and existing.get("point_light_sampling") == POINT_LIGHT_SAMPLING
+            and existing.get("camera_label_version") == 3
+            and diffuse_path
+            and (output_root / diffuse_path).is_file()
+        ):
+            return existing
     clear_scene()
     objects, meshes = import_asset(asset_path)
     asset_scale = normalize_asset(objects, meshes, float(config["canonical_size"]))
     add_stage(config)
-    camera, target = add_camera(config, rng)
-    fixtures = create_fixtures(camera, target, config, rng)
-    hdri = rng.choice(hdris) if hdris else None
+    if previous is None:
+        camera, target = add_camera(config, rng)
+        fixtures = create_fixtures(camera, target, config, rng)
+        hdri = rng.choice(hdris) if hdris else None
+    else:
+        camera, target, fixtures, hdri = restore_layout(previous)
     background = configure_world(hdri)
     passes = passes_config(config)
     passes_enabled = bool(passes.get("enabled", False))
@@ -1227,8 +1564,8 @@ def render_scene(asset_path, asset_root, output_root, hdris, view_index, config,
     camera_meta = camera_block(camera, target)
     passes_dir = directory / "passes"
     passes_meta = None
+    configure_passes()
     if passes_enabled:
-        configure_passes(config)
         passes_dir.mkdir(parents=True, exist_ok=True)
         material_audit = audit_materials()
         (passes_dir / "material_audit.json").write_text(
@@ -1265,7 +1602,7 @@ def render_scene(asset_path, asset_root, output_root, hdris, view_index, config,
         passes_meta = {
             "definition": {
                 "albedo": "cycles_diffuse_color",
-                "irradiance": "diffuse_radiance_over_albedo",
+                "irradiance": "cycles_diffuse_direct_plus_indirect_v2",
                 "normal": "camera_space_unit_opencv",
                 "eps": eps,
             },
@@ -1289,24 +1626,71 @@ def render_scene(asset_path, asset_root, output_root, hdris, view_index, config,
                 output_root
             ).as_posix()
 
-    def render_component(path: Path, label: str) -> None:
-        """Render one component and, when enabled, its derived irradiance pass."""
-        if passes_meta is None or not bool(passes.get("irradiance", True)):
+    save_irradiance = passes_meta is not None and bool(passes.get("irradiance", True))
+
+    def save_irradiance_pass(label, value):
+        path = passes_dir / "irradiance" / f"{label}.exr"
+        save_linear_image(path, value)
+        passes_meta["irradiance"][label] = path.relative_to(output_root).as_posix()
+
+    def render_component(path: Path, label: str):
+        if not save_irradiance:
             render_exr(path)
             return
-        outcome = render_exr(path, passes_dir, ("irradiance",), name=label, eps=eps)
-        if "irradiance" in outcome:
-            passes_meta["irradiance"][label] = outcome["irradiance"].relative_to(
-                output_root
-            ).as_posix()
+        _, direct, indirect = render_diffuse_passes(path)
+        save_irradiance_pass(label, intrinsic.derive_irradiance(direct, indirect))
+
+    import numpy as np
 
     ambient_path = directory / "ambient.exr"
-    emit_progress("stage", scene=sid, stage="ambient")
-    render_component(ambient_path, "ambient")
-    background.inputs["Strength"].default_value = 0
     dark_path = directory / "dark.exr"
+    ambient_diffuse_path = directory / "ambient_diffuse.exr"
+    scene = bpy.context.scene
+    denoise = scene.cycles.use_denoising
+    color_depth = scene.render.image_settings.color_depth
+    try:
+        scene.cycles.use_denoising = False
+        scene.render.image_settings.color_depth = "32"
+        with TemporaryDirectory(prefix="ambient_raw_", dir=directory) as work:
+            raw_ambient_path = Path(work) / "ambient.exr"
+            emit_progress("stage", scene=sid, stage="ambient")
+            raw = render_with_passes(
+                Path(work), ("color", "direct", "indirect", "normal_world"),
+                combined_path=raw_ambient_path,
+            )
+            color_on, direct_on, indirect_on, normal_on = (
+                read_linear_image(raw[key]) for key in ("color", "direct", "indirect", "normal_world")
+            )
+            ambient_raw = read_linear_image(raw_ambient_path)
+    finally:
+        scene.cycles.use_denoising = denoise
+        scene.render.image_settings.color_depth = color_depth
+
+    background.inputs["Strength"].default_value = 0
     emit_progress("stage", scene=sid, stage="dark")
-    render_exr(dark_path)
+    color_off, direct_off, indirect_off = render_diffuse_passes(dark_path)
+    ambient_irradiance = direct_on + indirect_on
+    dark_irradiance = direct_off + indirect_off
+    diffuse = color_on * ambient_irradiance - color_off * dark_irradiance
+    residual = ambient_raw - diffuse
+    if denoise:
+        clean = denoise_diffuse_layers(
+            {"diffuse": diffuse, "residual": residual}, color_on, normal_on,
+            directory, config.get("threads_per_worker", "auto"),
+        )
+        diffuse, residual = clean["diffuse"], clean["residual"]
+    else:
+        diffuse, residual = np.maximum(diffuse, 0), np.maximum(residual, 0)
+
+    save_linear_image(ambient_path, residual + diffuse)
+    save_linear_image(ambient_diffuse_path, diffuse)
+    if save_irradiance:
+        save_irradiance_pass("ambient", ambient_irradiance)
+        save_irradiance_pass("dark", dark_irradiance)
+        save_irradiance_pass("ambient_diffuse", irradiance_from_diffuse(diffuse, albedo_image, valid, eps))
+        passes_meta["definition"]["ambient_diffuse_irradiance"] = "processed_diffuse_over_reference_albedo"
+    del color_on, direct_on, indirect_on, normal_on, color_off, direct_off, indirect_off
+    del ambient_raw, ambient_irradiance, dark_irradiance, diffuse, residual
     in_scene_components = []
     fixture_energy = float(config["in_scene_light_energy"])
     fixture_radius = float(config["in_scene_light_radius"])
@@ -1318,13 +1702,8 @@ def render_scene(asset_path, asset_root, output_root, hdris, view_index, config,
         for index, fixture in enumerate(fixtures):
             mask_path = directory / "in_scene_lights" / f"fixture_{index:03d}_mask.png"
             emit_progress("stage", scene=sid, stage=f"fixture-mask {index + 1}/{len(fixtures)}")
-            render_fixture_mask(
-                mask_path,
-                fixture["mesh"],
-                fixture["material"],
-                background,
-                int(config.get("mask_samples", 1)),
-            )
+            if not render_fixture_mask(mask_path, fixture["mesh"], int(config.get("mask_samples", 1))):
+                raise RuntimeError(f"{sid}: placed fixture {index} has an empty visibility mask")
             set_fixture_emission(
                 fixture["material"],
                 (1.0, 1.0, 1.0, 1.0),
@@ -1355,12 +1734,19 @@ def render_scene(asset_path, asset_root, output_root, hdris, view_index, config,
     energy = float(config["point_light_base_energy"])
     point_components = []
     point_light_count = int(config["point_lights_per_scene"])
-    point_light = add_light("PointLight", "POINT", (0, 0, 0), energy, 0.0) if point_light_count else None
+    if previous is None:
+        placements = sample_point_lights(meshes, camera, config, rng, point_light_count) if point_light_count else []
+    else:
+        placements = [(Vector(light["renderer_position"]), light["diffuse"], light["region"])
+                      for light in previous["point_lights"]]
+    point_light = add_light("PointLight", "POINT", (0, 0, 0), energy, 0.0) if placements else None
+    forward = (target - camera.location).normalized()
+    right = forward.cross(Vector((0, 0, 1))).normalized()
+    up = right.cross(forward).normalized()
     try:
-        for index in range(point_light_count):
-            position = [rng.uniform(*config["light_position_ranges"][axis]) for axis in ("x", "y", "z")]
-            radius = rng.uniform(*config["point_light_radius_range"])
-            world_position = camera_to_world(camera, target, position)
+        for index, (world_position, radius, region) in enumerate(placements):
+            offset = world_position - target
+            position = [offset.dot(axis) for axis in (right, forward, up)]
             point_light.location = world_position
             point_light.data.shadow_soft_size = radius
             bpy.context.view_layer.update()
@@ -1369,31 +1755,11 @@ def render_scene(asset_path, asset_root, output_root, hdris, view_index, config,
             render_component(path, f"light_{index:03d}")
             point_components.append(
                 {"path": path.relative_to(output_root).as_posix(), "position": position,
-                 "renderer_position": list(world_position), "base_energy": energy, "diffuse": radius}
+                 "renderer_position": list(world_position), "base_energy": energy, "diffuse": radius, "region": region}
             )
     finally:
         if point_light is not None:
             remove_light(point_light)
-    diffuse_components = []
-    world_position = camera_to_world(camera, target, config["diffuse_light_position"])
-    spreads = config["diffuse_sizes"]
-    area_light = add_light("AreaLight", "AREA", world_position, energy, float(spreads[0])) if spreads else None
-    try:
-        if area_light is not None:
-            look_at(area_light, target)
-        for index, spread in enumerate(spreads):
-            area_light.data.size = float(spread)
-            bpy.context.view_layer.update()
-            path = directory / "diffuse" / f"spread_{index:02d}.exr"
-            emit_progress("stage", scene=sid, stage=f"diffuse {index + 1}/{len(spreads)}")
-            render_exr(path)
-            diffuse_components.append(
-                {"path": path.relative_to(output_root).as_posix(),
-                 "level": index / max(len(spreads) - 1, 1), "size": float(spread)}
-            )
-    finally:
-        if area_light is not None:
-            remove_light(area_light)
     metadata = {
         "id": sid,
         "asset_uid": asset_path.stem,
@@ -1403,9 +1769,12 @@ def render_scene(asset_path, asset_root, output_root, hdris, view_index, config,
         "ambient": ambient_path.relative_to(output_root).as_posix(),
         "dark": dark_path.relative_to(output_root).as_posix(),
         "point_lights": point_components,
-        "diffuse": diffuse_components,
+        "point_light_sampling": POINT_LIGHT_SAMPLING,
+        "ambient_diffuse": ambient_diffuse_path.relative_to(output_root).as_posix(),
+        "ambient_diffuse_definition": AMBIENT_DIFFUSE_DEFINITION,
         "in_scene_lights": in_scene_components,
         "camera": camera_meta,
+        "camera_label_version": 3,
         "canonical": canonical,
     }
     if passes_meta is not None:
@@ -1442,6 +1811,7 @@ except ImportError:
 
 if __name__ == "__main__":
     if bpy is None:
-        launch_blender(parse_outer_args().config)
+        args = parse_outer_args()
+        launch_blender(args.config, args.repair_list, args.rerender_all or args.repair_output)
     else:
         blender_main()

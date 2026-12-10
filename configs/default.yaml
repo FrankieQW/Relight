@@ -9,29 +9,30 @@
 
 paths:
   # 资产根目录：递归扫描 .glb / .gltf / .fbx / .obj / .blend
-  object_root: /data/objaverse
+  object_root: /mnt/afs_fangwenqi/data/Objaverse
   # HDRI 根目录：递归扫描 .hdr / .exr；不需要就写 null
-  hdri_root: null
+  hdri_root: /mnt/afs_fangwenqi/data/polyhaven_hdri
   # 产物根目录：components/、manifests/、render_workers/ 都写在这里
-  render_output_root: outputs/dataset
+  render_output_root: /mnt/afs_fangwenqi/data/simple
 
 render:
   # ---- Blender 与并行 ----
-  blender_executable: /opt/blender-4.5/blender
+  blender_executable: /mnt/afs_fangwenqi/blender/blender
   gpu_ids: [0]              # 非空、互不重复的非负编号；worker 按轮转分配
-  workers_per_gpu: 1        # 每张卡起几个 Blender 进程
-  threads_per_worker: auto  # auto 或 >=1 的整数
+  workers_per_gpu: 14       # 单张 A100，14 核 CPU 作业
+  threads_per_worker: 1    # 限制单 worker 的 CPU 渲染线程
 
   # ---- 渲染 ----
   resolution: 960
   engine: CYCLES
   samples: 64
   denoise: true
+  denoising_use_gpu: true
   mask_samples: 1           # fixture mask 专用采样数
   device: GPU
   compute_device_type: CUDA
   require_gpu: true
-  persistent_data: false
+  persistent_data: true
 
   # ---- 采样与切分 ----
   views_per_asset: 2
@@ -44,9 +45,9 @@ render:
   fail_fast: false          # true = 首个异常直接抛出（排查问题用，会中断整批）
 
   # ---- 内禀通道（albedo / irradiance / normal），默认关闭 ----
-  # 关闭时输出与未引入 pass 时完全一致；开启后每个样本多出 passes/ 子目录。
+  # ambient_diffuse.exr 始终输出。开启后每个样本另有 passes/ 子目录。
   passes:
-    enabled: false
+    enabled: true
     albedo: true
     normal: true
     irradiance: true
@@ -77,14 +78,6 @@ render:
   point_lights_per_scene: 16
   point_light_base_energy: 500.0
   point_light_radius_range: [0.03, 0.25]
-  light_position_ranges:
-    x: [-1.2, 1.2]
-    y: [-0.6, 1.2]
-    z: [0.15, 1.8]
-
-  # ---- 漫射分量 ----
-  diffuse_sizes: [0.05, 0.2, 0.4, 0.7, 1.0, 1.5]
-  diffuse_light_position: [0.0, 0.3, 1.3]
 
   # ---- 画面内灯具（场景内光源）分量 ----
   in_scene_lights_per_scene: 1
@@ -95,4 +88,4 @@ render:
   in_scene_position_ranges:
     x: [-0.8, 0.8]
     y: [-0.6, -0.1]
-    z: [0.4, 1.2]
+    z: [-0.4, 0.8]

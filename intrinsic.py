@@ -8,7 +8,7 @@ and decide whether the material pipeline actually delivered textures.
 Definitions (also documented in ``datasimplecompose/README.md``)::
 
     albedo(p)        = Cycles Diffuse Color(p)                     # linear, unlit
-    irradiance_L(p)  = (DiffuseDirect_L + DiffuseIndirect_L)(p) / albedo(p)   # E/pi
+    irradiance_L(p)  = (DiffuseDirect_L + DiffuseIndirect_L)(p)   # E/pi
     normal_camera(p) = R_cam^T . N_world(p)                        # unit, X right/Y down/Z forward
     valid(p)         = albedo(p) >= eps  and  ||N_world(p)|| > 0
 
@@ -44,32 +44,13 @@ def _as_image(value: Any, name: str) -> np.ndarray:
     return array[..., :3]
 
 
-def derive_irradiance(
-    diffuse_color: Any,
-    diffuse_direct: Any,
-    diffuse_indirect: Any,
-    *,
-    eps: float = DEFAULT_EPS,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(irradiance, valid)`` with ``E/pi = (direct + indirect) / albedo``.
-
-    ``valid`` is per pixel and requires *every* albedo channel to reach ``eps``;
-    those pixels get irradiance 0 so downstream code never has to handle NaN.
-    """
-    if eps <= 0:
-        raise ValueError("eps must be positive")
-    albedo = _as_image(diffuse_color, "diffuse_color")
+def derive_irradiance(diffuse_direct: Any, diffuse_indirect: Any) -> np.ndarray:
+    """Return effective diffuse irradiance from the two Cycles lighting passes."""
     direct = _as_image(diffuse_direct, "diffuse_direct")
     indirect = _as_image(diffuse_indirect, "diffuse_indirect")
-    if albedo.shape != direct.shape or albedo.shape != indirect.shape:
-        raise ValueError(
-            f"pass shapes disagree: {albedo.shape}, {direct.shape}, {indirect.shape}"
-        )
-    valid = np.all(albedo >= eps, axis=2)
-    safe = np.where(valid[..., None], albedo, 1.0)
-    irradiance = np.where(valid[..., None], (direct + indirect) / safe, 0.0)
-    irradiance = np.nan_to_num(irradiance, nan=0.0, posinf=0.0, neginf=0.0)
-    return irradiance.astype(np.float32), valid
+    if direct.shape != indirect.shape:
+        raise ValueError(f"pass shapes disagree: {direct.shape}, {indirect.shape}")
+    return direct + indirect
 
 
 def world_normals_to_camera(
