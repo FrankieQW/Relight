@@ -103,17 +103,33 @@ FLUX.1-Kontext-dev 使用其模型页面声明的非商业许可；模型产物�
 
 ```text
 ambient_scale  = dark + (ambient - dark) * scale
-global_diffuse = ambient + max(diffuse_k - dark, 0) * fill_strength
-add_light      = ambient + max(point_component - dark, 0) * chroma * intensity
-in_scene_light = ambient + max(fixture_on - dark, 0) * chroma * intensity
+global_diffuse = ambient + (diffuse_scale - 1) * D
+light_pass     = max(light_render - dark, 0)
+tinted_pass    = light_pass * rgb
+gain           = sum(Y(light_pass)) / sum(Y(tinted_pass))
+target         = ambient + sum(tinted_pass * gain * intensity)
 ```
 
-其中 `chroma = color / max(color)`（色品，最大通道恒为 1，亮度只由 `intensity`
-承担）。`diffuse_k` 是由 `fill_index` 选中的补光档位，`fill_strength` 是该档整档渲染
-的倍数（`1.0` = 原样整档，`0.15` = 该档的 15%），因此不依赖 manifest 里 `level`
-的语义，图像 target 与 AIN irradiance target 也用同一个乘数。
+`D` 是同一相机、同一原始照明下 `ambient` 自带的漫反射辐射贡献。线性 RGB pass 的路径
+可填在 manifest 的 `passes.ambient_diffuse` 或顶层 `ambient_diffuse`。加载器也会在
+`ambient` 图像同目录及其 `passes/` 子目录中查找 `ambient_diffuse.exr` 或 `ambient_diffuse.npy`。
+`diffuse_scale` 是非负倍率，默认训练范围为 `[0, 1.5]`。
+`0` 移除全部漫反射，`0.5` 保留一半，`1` 保留原值，`1.5` 增强到原来的 1.5 倍。
+缺少该 pass 的场景无法抽到 `global_diffuse`。若整个 split 都缺少该 pass，开启该任务时
+数据集初始化会报错。
 
-随后执行 exposure、Reinhard tone mapping、中心裁剪和缩放，输入 VAE 的范围为 `[-1,1]`。
+`add_light` 对所选点光源逐盏执行上述灯光公式，`in_scene_light` 对所选场景灯具执行
+同样的公式。控制 RGB 用最大通道为 1 的形式记录。合成时用整张灯光 pass 换色前后的
+亮度和计算统一倍率 `gain`，最后乘 `intensity`，因此同一盏灯在相同 `intensity` 下换色，
+其 tone mapping 前的总亮度贡献保持一致。亮度权重根据灯光 EXR 的色彩空间元数据
+确定。EXR 未标注色彩空间或输入为 NPY 时，使用 `data.light_luminance_weights`，默认
+为线性 Rec.709。场景中的各个 pass 应使用同一个线性 RGB 色彩空间。
+
+AIN 辐照度使用相同的漫反射倍率和逐灯亮度补偿。可以通过
+`passes.irradiance.ambient_diffuse` 提供漫反射辐照度，缺少该项和默认路径时用 `D / albedo` 推导。
+
+图像预处理依次应用 exposure、将负通道裁到 0、中心裁剪、Reinhard tone mapping 和缩放，
+输入 VAE 的范围为 `[-1,1]`。
 同一个 `(split, index)` 总是使用同一 seed，因而得到同一 source/target/control。
 
 ### Composed 数据：先合成，再训练
@@ -139,20 +155,19 @@ CONFIG_FILE=configs/train.yaml bash scripts/precompose.sh --split train,validati
   非零退出码结束，适合在正式训练前做门禁。
 
 输出位于 `<paths.composed_output_root>/<export_id>/<split>/sample_XXXXXXXX/`。`export_id`
-由数据段、模型段和 manifest 内容哈希得到，修改 `data` 或 `model` 配置会生成新的导出目录，
-旧目录不会被复用。
+由合成版本、数据段、模型段和 manifest 内容哈希得到。修改合成版本或 `data`、`model`
+配置会生成新的导出目录。
 
 ## 5. Lighting token 结构
 
-`model.max_lights=3` 时共有 31 个 scalar tokens：
+`model.max_lights=3` 时共有 30 个 scalar tokens：
 
 ```text
 ambient                                      1
 global_diffuse                               1
-fill_radius                                  1
 3 × (slot_valid + xyz + rgb + intensity)    24
 in_scene (rgb + intensity)                   4
-总计                                        31
+总计                                        30
 ```
 
 每个 scalar token 包含：
@@ -163,6 +178,8 @@ in_scene (rgb + intensity)                   4
 - learned field embedding，用于区分 ambient、x、r、intensity 等字段；
 - learned task embedding；
 - learned lighting-type embedding。
+
+当前 lighting schema 为 v4，训练恢复和推理都要求使用同版本的 lighting encoder。
 
 这些 token 由 MLP 投影到 FLUX `joint_attention_dim`。文本 context 长度固定为 0，因此
 它们就是 FLUX context stream 中的全部 token。joint attention 中的区分方式是：
@@ -197,6 +214,8 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
+依赖中的 `OpenEXR>=3.3` 用于读取灯光 pass 的色彩空间元数据。
+
 ## 7. 配置
 
 唯一持久配置是 `configs/train.yaml`。默认值：
@@ -204,7 +223,7 @@ pip install -e .
 - 960×960；
 - BF16；
 - FLUX LoRA rank/alpha = 16/16；
-- 31 个 lighting tokens；
+- 30 个 lighting tokens；
 - 每个 scalar 使用 32 个 Fourier frequencies；
 - LightingTokenEncoder hidden dimension = 512，再投影到 FLUX context dimension；
 - 每卡 micro batch = 1；
@@ -307,10 +326,28 @@ PyTorch/CUDA/NCCL/驱动或双卡拓扑，而不是 FLUX、LoRA 或数据集代�
 加载模型前停止。`NCCL_SHM_DISABLE=1` 会牺牲通信速度换取更保守的本机 Socket
 传输。确认共享内存通信稳定后，可以显式设置 `NCCL_SHM_DISABLE=0` 恢复性能。
 
-输出默认位于：
+### 集群单节点 8 卡 A100
+
+在调度器分配的单个 8 卡 A100 节点上执行以下命令。
+
+```bash
+/bin/bash /mnt/afs_fangwenqi/programs/Relight/tools/train_a100.sh
+```
+
+脚本直接调用共享盘上的 `/mnt/afs_fangwenqi/.local/share/mamba/envs/flux/bin/python`，
+从脚本位置定位项目和配置。节点需要挂载环境、模型和数据所在的共享盘。GPU 可见范围由
+调度器分配，脚本校验可见的 8 张卡并执行 NCCL 预检，随后用 torchrun 在单节点启动训练。
+如果调度器负责提交任务，将这条命令作为作业命令，在节点上执行一次。
+
+当前配置使用 256 分辨率、AIN head 32、每卡 microbatch 14、梯度累计 2、
+学习率 `1e-4` 和 13,680 个优化步。标准输出日志位于 `logs/<run_name>/`，配置快照及权重
+位于 `checkpoint/<run_name>/`。可用 `--check-config` 或 `--check-data` 在开发机检查，
+两种检查都使用脚本内指定的 Python。
+
+当前训练配置的输出结构如下。
 
 ```text
-/mnt/afs_fangwenqi/new_method/outputs/flux_kontext_tokenlight_lora_fixture_mask/
+checkpoint/flux_kontext_a100_8x_256/
 ├── config.yaml
 ├── tensorboard/
 ├── checkpoint-500/
@@ -391,6 +428,27 @@ TensorBoard 会记录 `validation/loss` 和四种任务各自的 validation loss
 
 ## 10. 推理
 
+### 单样本四任务拼图
+
+```bash
+python tools/infer_four.py /path/to/component --tasks 0,1,2,3
+python tools/infer_four.py /path/to/component --tasks 0,2
+```
+
+`--tasks` 的编号依次为 `0` 环境亮度、`1` 全局漫反射、`2` 添加点光源、`3` 场景灯具。省略时运行全部任务。
+也可以直接传入样本的 `ambient.exr`。启用任务 `3` 时，脚本自动读取第一盏灯具的 mask，使用 `--fixture`
+可选择其他灯具。任务 `3` 用于独立图像时需要通过 `--mask /path/to/fixture_mask.png` 提供 mask。
+默认加载当前配置的 `best_checkpoint`，可用 `--lora /path/to/checkpoint` 指定权重。
+
+输出目录为 `results/inference/infer_four_<timestamp>/`。每个任务保存一张 PNG，参数标在推理图下方。
+环境倍率从 0.2 到 1.5，漫反射倍率从 0.0 到 1.5，灯具强度从 0.2 到 2.0，三者均以 0.1 递增。
+这三项任务的合成 GT 位于对应推理图上方，灯具换色使用 EXR 亮度权重补偿。没有场景元数据时，
+这三项任务的 GT 标记为不可用。
+
+`add_light` 拼图直接展示中心、六个轴向和八个前后斜向的推理结果。相机空间坐标除以
+`canonical.asset_size` 后传给模型，图中显示该归一化坐标。没有场景元数据时使用 1.5 米物体尺度
+和 3.5 米相机目标距离。完整参数和 GT 来源记录在同名 `logs/` 子目录的 `settings.json`。
+
 ### Ambient scale
 
 专用 ambient 推理入口只需要输入 ambient EXR、LoRA 目录和输出路径：
@@ -435,12 +493,10 @@ bash scripts/infer.sh \
   --source /path/to/source.exr \
   --output /path/to/result.png \
   --task global_diffuse \
-  --fill-strength 1.0 \
-  --fill-index 4
+  --diffuse-scale 0.5
 ```
 
-`--fill-index` 是 `diffuse/spread_*` 的档位（1~5），决定补光的软硬与形状；
-`--fill-strength` 是该档整档补光的倍数（`1.0` = 原样整档，`0.15` = 该档的 15%）。
+`--diffuse-scale` 表示原始漫反射倍率，`0.5` 会保留一半，`1.5` 会增强到原来的 1.5 倍。
 
 ### Add light
 
@@ -455,7 +511,8 @@ bash scripts/infer.sh \
   --light '0.2,-0.1,0.8,1.0,0.7,0.4,1.2'
 ```
 
-`r,g,b` 是色品（最大通道恒为 1），亮度全部由 `intensity` 控制。
+`r,g,b` 指定颜色的通道比例，CLI 会将其最大通道归一化为 1。
+`intensity` 指定相对于原始灯光 pass 的亮度倍率。
 
 ### In-scene light
 

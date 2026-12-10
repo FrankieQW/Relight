@@ -4,6 +4,7 @@ import argparse
 from functools import lru_cache
 import inspect
 import json
+from math import isfinite
 from pathlib import Path
 from collections.abc import Sequence
 import warnings
@@ -21,6 +22,7 @@ from .lighting import (
     SCHEMA_VERSION,
     make_text_free_condition,
 )
+from .radiometry import light_chromaticity
 
 
 @lru_cache(maxsize=1)
@@ -64,15 +66,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--ambient-scale", type=float)
     parser.add_argument(
-        "--fill-strength",
+        "--diffuse-scale",
         type=float,
-        help="multiplier of the selected band's full fill for global_diffuse "
-        "(1.0 = the rendered pass)",
-    )
-    parser.add_argument(
-        "--fill-index",
-        type=int,
-        help="diffuse/spread_* index for global_diffuse (1..5)",
+        help="nonnegative multiplier of the original diffuse contribution (1.0 keeps it unchanged)",
     )
     parser.add_argument(
         "--light",
@@ -105,24 +101,16 @@ def structured_control(args: argparse.Namespace) -> dict[str, object]:
             raise ValueError("ambient_scale requires --ambient-scale")
         control: dict[str, object] = {"scale": float(args.ambient_scale)}
     elif args.task == "global_diffuse":
-        if args.fill_strength is None or args.fill_index is None:
-            raise ValueError("global_diffuse requires --fill-strength and --fill-index")
-        fill_index = int(args.fill_index)
-        if not 1 <= fill_index <= 5:
-            raise ValueError(
-                "--fill-index must be one of the trained bands 1..5 "
-                "(0 is the empty placeholder the dataset skips)"
-            )
-        control = {
-            "fill_strength": float(args.fill_strength),
-            "fill_index": fill_index,
-        }
+        if args.diffuse_scale is None or not isfinite(args.diffuse_scale) or args.diffuse_scale < 0:
+            raise ValueError("global_diffuse requires a finite, nonnegative --diffuse-scale")
+        control = {"diffuse_scale": float(args.diffuse_scale)}
     elif args.task == "add_light":
         if not args.light:
             raise ValueError("add_light requires at least one --light")
         lights = []
         for value in args.light:
             x, y, z, r, g, b, intensity = comma_floats(value, 7, "--light")
+            r, g, b = light_chromaticity([r, g, b]).tolist()
             lights.append(
                 {
                     "x": x, "y": y, "z": z, "r": r, "g": g, "b": b,
@@ -135,7 +123,9 @@ def structured_control(args: argparse.Namespace) -> dict[str, object]:
             raise ValueError(
                 "in_scene_light requires --fixture-rgb and --fixture-intensity"
             )
-        r, g, b = comma_floats(args.fixture_rgb, 3, "--fixture-rgb")
+        r, g, b = light_chromaticity(
+            comma_floats(args.fixture_rgb, 3, "--fixture-rgb")
+        ).tolist()
         control = {
             "r": r,
             "g": g,

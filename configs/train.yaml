@@ -1,22 +1,24 @@
 paths:
   # Complete local Diffusers snapshot. Training never downloads missing files.
-  pretrained_model: /home/frankie/models/FLUX.1-Kontext-dev
+  pretrained_model: /mnt/afs_fangwenqi/models/FLUX.1-Kontext-dev
   # AIN intrinsically decomposed dataset: every scene metadata must carry a
   # `passes` block (albedo / normal_camera / valid_mask + irradiance index).
   # Adjust this root to wherever the dataset was re-rendered with
   # `passes.enabled: true`.
-  dataset_root: /home/frankie/data/data_with_AIN
-  train_manifest: /home/frankie/data/data_with_AIN/manifests/train.jsonl
-  validation_manifest: /home/frankie/data/data_with_AIN/manifests/validation.jsonl
-  test_manifest: /home/frankie/data/data_with_AIN/manifests/test.jsonl
-  output_root: /home/frankie/programs/Relight/outputs
+  dataset_root: /mnt/afs_fangwenqi/data/simple_rerendered
+  train_manifest: /mnt/afs_fangwenqi/data/simple_rerendered/manifests/train.jsonl
+  validation_manifest: /mnt/afs_fangwenqi/data/simple_rerendered/manifests/validation.jsonl
+  test_manifest: /mnt/afs_fangwenqi/data/simple_rerendered/manifests/test.jsonl
+  output_root: /mnt/afs_fangwenqi/programs/Relight/checkpoint
   # Optional cache of generated condition/target PNGs and lighting metadata.
-  composed_output_root: /home/frankie/data/composed_data
-  resume_checkpoint: null
+  composed_output_root: /mnt/afs_fangwenqi/data/composed_data
+  resume_checkpoint: /mnt/afs_fangwenqi/programs/Relight/checkpoint/flux_kontext_a100_8x_256/checkpoint-15000
 
 data:
-  resolution: 960
+  resolution: 256
   exposure: 1.0
+  # Fallback for EXR passes without color metadata and for NPY passes (linear Rec.709).
+  light_luminance_weights: [0.2126, 0.7152, 0.0722]
   num_workers: 4
   seed: 20260827
   samples_per_scene:
@@ -31,10 +33,8 @@ data:
     in_scene_light: 0.25
   ranges:
     ambient_scale: [0.2, 1.5]
-    # Multiplier on the selected diffuse pass: 1.0 = the full rendered fill,
-    # 0.15 = 15% of it. ``fill_index`` selects the band; the same factor scales
-    # the image target and the AIN irradiance target.
-    fill_strength: [0.15, 1.2]
+    # Multiplier of the original ambient diffuse contribution.
+    diffuse_scale: [0.0, 1.5]
     light_color: [0.4, 1.0]
     light_intensity: [0.2, 2.0]
     fixture_intensity: [0.2, 2.0]
@@ -53,7 +53,7 @@ intrinsic:
   albedo_weight: 1.0       # lambda_A
   normal_weight: 1.0       # lambda_N
   irradiance_weight: 1.0   # lambda_I
-  head_resolution: 120     # supervision resolution: 60 / 120 / 240
+  head_resolution: 32      # matches the 256 / 8 VAE latent grid
   hidden_channels: 256
   sigma_weight_power: 1.0  # p in w(sigma) = clamp((1-sigma)/tau, 0, 1) ** p
   sigma_weight_tau: 1.0    # tau
@@ -68,7 +68,7 @@ model:
   lighting_attention_mass: 0.05
   # Adds beta = log(p/(1-p) * N_non-light/N_light) to image->lighting logits.
   # Set to false to train without the attention-logits bias.
-  lighting_attention_bias_enabled: true
+  lighting_attention_bias_enabled: false
 
 lighting:
   hidden_dim: 512
@@ -97,14 +97,14 @@ lora:
 
 train:
   mixed_precision: bf16
-  micro_batch_size: 1
-  gradient_accumulation_steps: 4
-  max_steps: 15000
+  micro_batch_size: 14
+  gradient_accumulation_steps: 2
+  max_steps: 20000
   learning_rate: 1.0e-4
   weight_decay: 1.0e-4
   max_grad_norm: 1.0
   checkpointing_steps: 500
-  checkpoints_total_limit: 5
+  checkpoints_total_limit: 0
   validation_steps: 500
   validation_batches: 64
   validation_seed: 12345
@@ -112,7 +112,7 @@ train:
   guidance_scale: 3.5
   vae_encode_mode: mode
   seed: 42
-  run_name: flux_kontext_tokenlight_lora_intrinsic
+  run_name: flux_kontext_a100_8x_256_20000
 
 infer:
   steps: 28

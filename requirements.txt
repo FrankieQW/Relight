@@ -11,6 +11,7 @@ protobuf
 PyYAML
 numpy<2
 opencv-python-headless
+OpenEXR>=3.3
 Pillow
 tensorboard
 tqdm

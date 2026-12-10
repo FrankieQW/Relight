@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-export HOME="${HOME:-/home/frankie}"
-PROJECT_ROOT="${PROJECT_ROOT:-/home/frankie/programs/Relight}"
+export HOME="${HOME:-/mnt/afs_fangwenqi/}"
+PROJECT_ROOT="${PROJECT_ROOT:-/mnt/afs_fangwenqi/programs/Relight}"
 # CONDA_ROOT="${CONDA_ROOT:-/home/frankie/miniconda3}"
 # CONDA_ENV="${CONDA_ENV:-${CONDA_ROOT}/envs/flux-kontext}"
 CONFIG_FILE="${CONFIG_FILE:-${PROJECT_ROOT}/configs/train.yaml}"

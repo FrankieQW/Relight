@@ -5,5 +5,8 @@ __pycache__/
 .venv/
 outputs/
 runs/
+logs/
+checkpoint/
+tmp/
 *.log
 

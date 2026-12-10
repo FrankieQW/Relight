@@ -132,7 +132,7 @@ def install_lighting_attention_processor(transformer: nn.Module, target_mass: fl
 
 # Bumped whenever the scalar token layout or the meaning of a token changes.
 # Checkpoints store this value and refuse to load on a mismatch.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 TASK_NAMES = ("ambient_scale", "global_diffuse", "add_light", "in_scene_light")
 TASK_IDS = {name: index for index, name in enumerate(TASK_NAMES)}
@@ -157,7 +157,7 @@ class LightingSchema:
     def __init__(self, max_lights: int):
         if max_lights < 1:
             raise ValueError("max_lights must be positive")
-        names = ["ambient", "global_diffuse", "fill_radius"]
+        names = ["ambient", "global_diffuse"]
         for slot in range(max_lights):
             names.append(f"add_light.{slot}.valid")
             names.extend(f"add_light.{slot}.{field}" for field in ADD_LIGHT_FIELDS)
@@ -183,10 +183,7 @@ class LightingSchema:
         if task == "ambient_scale":
             set_value("ambient", float(control["scale"]))
         elif task == "global_diffuse":
-            # Multiplier of the selected band's full fill: 1.0 = the rendered pass.
-            set_value("global_diffuse", float(control["fill_strength"]))
-            # Softness band index k in [1, 5], rescaled to [0.2, 1.0].
-            set_value("fill_radius", float(control["fill_index"]) / 5.0)
+            set_value("global_diffuse", float(control["diffuse_scale"]))
         elif task == "add_light":
             lights = list(control["lights"])
             if len(lights) > self.max_lights:

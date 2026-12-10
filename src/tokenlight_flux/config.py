@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,6 @@ def _validate(config: dict[str, Any]) -> None:
         "data.tasks",
         "data.task_probabilities",
         "data.ranges.ambient_scale",
-        "data.ranges.fill_strength",
         "data.ranges.light_color",
         "data.ranges.light_intensity",
         "data.ranges.fixture_intensity",
@@ -109,9 +109,25 @@ def _validate(config: dict[str, Any]) -> None:
         raise ConfigError("task probabilities cannot be negative")
     if sum(float(probabilities.get(task, 0.0)) for task in tasks) <= 0:
         raise ConfigError("enabled task probabilities must have a positive sum")
+    if "global_diffuse" in tasks:
+        _require(config, "data.ranges.diffuse_scale")
     for name, value in config["data"]["ranges"].items():
-        if not isinstance(value, list) or len(value) != 2 or float(value[0]) > float(value[1]):
+        if not isinstance(value, list) or len(value) != 2:
             raise ConfigError(f"data.ranges.{name} must be [minimum, maximum]")
+        low, high = map(float, value)
+        if not isfinite(low) or not isfinite(high) or low > high:
+            raise ConfigError(f"data.ranges.{name} must be a finite [minimum, maximum]")
+        if name == "diffuse_scale" and low < 0.0:
+            raise ConfigError("data.ranges.diffuse_scale must be nonnegative")
+        if name == "light_color" and (low < 0.0 or high <= 0.0):
+            raise ConfigError("data.ranges.light_color must be nonnegative with a positive maximum")
+    if "light_luminance_weights" in config["data"]:
+        weights = config["data"]["light_luminance_weights"]
+        if not isinstance(weights, list) or len(weights) != 3:
+            raise ConfigError("data.light_luminance_weights must contain three RGB coefficients")
+        coefficients = list(map(float, weights))
+        if not all(map(isfinite, coefficients)) or sum(coefficients) <= 0.0:
+            raise ConfigError("data.light_luminance_weights must be finite with a positive sum")
     if int(config["model"]["max_lights"]) < 1:
         raise ConfigError("model.max_lights must be positive")
     fixture_stride = int(config["model"]["fixture_mask_stride"])
