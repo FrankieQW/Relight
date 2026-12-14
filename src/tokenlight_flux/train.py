@@ -543,6 +543,7 @@ def main() -> None:
                 json.dumps(
                     {
                         "schema_version": SCHEMA_VERSION,
+                        "fixture_edit_lit_source": True,
                         "schema_names": list(schema.names),
                         "max_lights": schema.max_lights,
                         "context_dim": context_dim,
@@ -600,6 +601,7 @@ def main() -> None:
         if not metadata_path.is_file():
             raise FileNotFoundError(f"checkpoint has no lighting metadata: {metadata_path}")
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata.pop("fixture_edit_lit_source", None)
         expected_metadata = {
             "schema_version": SCHEMA_VERSION,
             "schema_names": list(schema.names),

@@ -107,7 +107,9 @@ global_diffuse = ambient + (diffuse_scale - 1) * D
 light_pass     = max(light_render - dark, 0)
 tinted_pass    = light_pass * rgb
 gain           = sum(Y(light_pass)) / sum(Y(tinted_pass))
-target         = ambient + sum(tinted_pass * gain * intensity)
+add_light_target      = ambient + sum(tinted_pass * gain * intensity)
+in_scene_light_source = dark + light_pass
+in_scene_light_target = dark + tinted_pass * gain * intensity
 ```
 
 `D` 是同一相机、同一原始照明下 `ambient` 自带的漫反射辐射贡献。线性 RGB pass 的路径
@@ -118,14 +120,15 @@ target         = ambient + sum(tinted_pass * gain * intensity)
 缺少该 pass 的场景无法抽到 `global_diffuse`。若整个 split 都缺少该 pass，开启该任务时
 数据集初始化会报错。
 
-`add_light` 对所选点光源逐盏执行上述灯光公式，`in_scene_light` 对所选场景灯具执行
-同样的公式。控制 RGB 用最大通道为 1 的形式记录。合成时用整张灯光 pass 换色前后的
+`add_light` 对所选点光源逐盏合成。`in_scene_light` 使用只开所选灯具的 pass 和 `dark`，
+输入已包含该灯具的原始贡献，目标只调整这盏灯的贡献。白光强度为 1 时，输入和目标相同。
+控制 RGB 用最大通道为 1 的形式记录。合成时用整张灯光 pass 换色前后的
 亮度和计算统一倍率 `gain`，最后乘 `intensity`，因此同一盏灯在相同 `intensity` 下换色，
 其 tone mapping 前的总亮度贡献保持一致。亮度权重根据灯光 EXR 的色彩空间元数据
 确定。EXR 未标注色彩空间或输入为 NPY 时，使用 `data.light_luminance_weights`，默认
 为线性 Rec.709。场景中的各个 pass 应使用同一个线性 RGB 色彩空间。
 
-AIN 辐照度使用相同的漫反射倍率和逐灯亮度补偿。可以通过
+AIN 辐照度使用相同的漫反射倍率和逐灯亮度补偿。场景灯具的目标辐照度仅包含所选灯具的贡献。可以通过
 `passes.irradiance.ambient_diffuse` 提供漫反射辐照度，缺少该项和默认路径时用 `D / albedo` 推导。
 
 图像预处理依次应用 exposure、将负通道裁到 0、中心裁剪、Reinhard tone mapping 和缩放，
@@ -436,7 +439,8 @@ python tools/infer_four.py /path/to/component --tasks 0,2
 ```
 
 `--tasks` 的编号依次为 `0` 环境亮度、`1` 全局漫反射、`2` 添加点光源、`3` 场景灯具。省略时运行全部任务。
-也可以直接传入样本的 `ambient.exr`。启用任务 `3` 时，脚本自动读取第一盏灯具的 mask，使用 `--fixture`
+也可以直接传入样本的 `ambient.exr`。对于用新公式训练的 checkpoint，任务 `3` 会从灯具 pass
+重建单灯输入和 GT，旧 checkpoint 使用原有的 ambient 输入及其 GT。启用任务 `3` 时，脚本自动读取第一盏灯具的 mask，使用 `--fixture`
 可选择其他灯具。任务 `3` 用于独立图像时需要通过 `--mask /path/to/fixture_mask.png` 提供 mask。
 默认加载当前配置的 `best_checkpoint`，可用 `--lora /path/to/checkpoint` 指定权重。
 
@@ -448,6 +452,17 @@ python tools/infer_four.py /path/to/component --tasks 0,2
 `add_light` 拼图直接展示中心、六个轴向和八个前后斜向的推理结果。相机空间坐标除以
 `canonical.asset_size` 后传给模型，图中显示该归一化坐标。没有场景元数据时使用 1.5 米物体尺度
 和 3.5 米相机目标距离。完整参数和 GT 来源记录在同名 `logs/` 子目录的 `settings.json`。
+
+### 集群单卡场景灯具与人像推理
+
+在分配了一张 A100 80GB 的节点上执行 `bash tools/infer_world_off_best_a100.sh`。
+脚本使用共享盘上的 `flux` Python，顺序处理 `input.png`、`input2.png` 和 `portrait.png`。
+前两张使用各自的 mask 跑场景灯具，人像跑其余三项。权重取自
+`flux_kontext_a100_8x_256_in_scene_light_world_off/best_checkpoint`。
+
+默认每批最多生成 3 张扫参图，三组输入串行执行。批量生成遇到 CUDA OOM 时，
+`infer_four.py` 会缩小批量重试，并记录峰值预留显存。可向启动脚本传入一个整数限制批量。
+日志目录在启动时打印，完整拼图路径会汇总至该目录的 `results.txt`。
 
 ### Ambient scale
 

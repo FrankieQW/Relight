@@ -12,10 +12,12 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import torch
 from PIL import Image, ImageDraw, ImageFont
 
 from sweep_common import (
     PROJECT_ROOT,
+    checkpoint_metadata,
     classify_input,
     load_scene,
     manual_light_entry,
@@ -25,7 +27,7 @@ from sweep_common import (
 )
 from tokenlight_flux.config import load_config
 from tokenlight_flux.dataset import load_condition_image, load_fixture_mask
-from tokenlight_flux.infer import generate_tokenlight_image, load_tokenlight_runtime
+from tokenlight_flux.infer import generate_tokenlight_batch, load_tokenlight_runtime
 from tokenlight_flux.lighting import TASK_NAMES
 from tokenlight_flux.radiometry import REC709_LUMINANCE, exr_luminance_weights, light_pass_gain
 
@@ -53,7 +55,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--guidance-scale", type=float)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--cpu-offload", action="store_true")
+    parser.add_argument("--batch-size", type=int, default=1, help="maximum sweep images per batch")
     args = parser.parse_args()
+    if args.batch_size < 1:
+        parser.error("--batch-size must be positive")
     task_ids = {str(index): name for index, name in enumerate(TASK_NAMES)}
     selected_ids = dict.fromkeys(value.strip() for value in args.tasks.split(","))
     if selected_ids.keys() - task_ids.keys():
@@ -131,13 +136,15 @@ def read_reference_pass(path: Path, shape: tuple[int, ...]) -> np.ndarray:
 def build_references(
     sweeps: dict[str, list[tuple[str, dict]]], scene: dict, folder: Path,
     image_path: Path, config: dict, fixture: dict | None,
-) -> tuple[dict[str, list[Image.Image]], dict]:
+    *, fixture_edit_lit_source: bool = True,
+) -> tuple[dict[str, list[Image.Image]], dict, Image.Image | None]:
     ambient_sweep = sweeps.get("ambient_scale")
     diffuse_sweep = sweeps.get("global_diffuse")
     fixture_sweep = sweeps.get("in_scene_light") if fixture is not None else None
     references, sources = {}, {}
+    fixture_condition = None
     if not (ambient_sweep or diffuse_sweep or fixture_sweep):
-        return references, sources
+        return references, sources, fixture_condition
 
     root = Path(config["paths"]["dataset_root"]).expanduser()
     resolution = int(config["data"]["resolution"])
@@ -167,7 +174,7 @@ def build_references(
         sources["ambient_diffuse"] = str(diffuse_path)
 
     if not (ambient_sweep or fixture_sweep):
-        return references, sources
+        return references, sources, fixture_condition
     dark_path = resolve_asset_path(scene.get("dark") or "dark.exr", folder, root)
     dark = read_reference_pass(dark_path, ambient.shape)
     sources["dark"] = str(dark_path)
@@ -181,14 +188,17 @@ def build_references(
         contribution = np.maximum(read_reference_pass(path, ambient.shape) - dark, 0.0)
         fallback = tuple(map(float, config["data"].get("light_luminance_weights", REC709_LUMINANCE)))
         weights = exr_luminance_weights(path, fallback)
+        base = dark if fixture_edit_lit_source else ambient
+        if fixture_edit_lit_source:
+            fixture_condition = display(dark + contribution)
         fixture_references = []
         for _, control in fixture_sweep:
             rgb = np.array([control[key] for key in ("r", "g", "b")], dtype=np.float32)
             gain = light_pass_gain(contribution, rgb, weights, path)
-            fixture_references.append(display(ambient + contribution * (rgb * (gain * control["intensity"]))))
+            fixture_references.append(display(base + contribution * (rgb * (gain * control["intensity"]))))
         references["in_scene_light"] = fixture_references
         sources["fixture"] = str(path)
-    return references, sources
+    return references, sources, fixture_condition
 
 
 def build_overview(
@@ -287,7 +297,12 @@ def main() -> None:
         raise ValueError("steps must be positive")
     condition = load_condition_image(image_path, resolution, exposure)
     mask = load_fixture_mask(mask_path, resolution) if mask_path is not None else None
+    lora = args.lora or (
+        Path(config["paths"]["output_root"]) / config["train"]["run_name"] / "best_checkpoint"
+    )
+    fixture_edit_lit_source = bool(checkpoint_metadata(lora.expanduser()).get("fixture_edit_lit_source"))
     references, reference_sources = {}, {}
+    fixture_condition = None
     if folder is not None and scene:
         if fixture and (not fixture.get("mask") or not (fixture.get("path") or fixture.get("on"))):
             fixture = None
@@ -299,15 +314,13 @@ def main() -> None:
             else:
                 if not mask.equal(load_fixture_mask(official_mask, resolution)):
                     fixture = None
-        references, reference_sources = build_references(
+        references, reference_sources, fixture_condition = build_references(
             sweeps, scene, folder, image_path, config, fixture,
+            fixture_edit_lit_source=fixture_edit_lit_source,
         )
     missing_gt = [task for task in sweeps if task != "add_light" and task not in references]
     if missing_gt:
         print(f"GT unavailable for: {', '.join(missing_gt)}", flush=True)
-    lora = args.lora or (
-        Path(config["paths"]["output_root"]) / config["train"]["run_name"] / "best_checkpoint"
-    )
     pipeline, schema, dtype, model_path, lora_path = load_tokenlight_runtime(
         config, lora.expanduser().resolve(), cpu_offload=args.cpu_offload
     )
@@ -326,7 +339,9 @@ def main() -> None:
         "output": str(output), "exposure": exposure,
         "canonical_asset_size": asset_size, "camera_target_depth": center_depth,
         "ground_truth_passes": reference_sources,
+        "fixture_edit_lit_source": fixture_edit_lit_source,
         **settings,
+        "batch_size": args.batch_size,
         "sweeps": {
             task: [{"label": label, "control": control} for label, control in variants]
             for task, variants in sweeps.items()
@@ -334,18 +349,37 @@ def main() -> None:
     }
     (log_dir / "settings.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
+    batch_size = args.batch_size
     for task, variants in sweeps.items():
-        panels = [(condition, "Input")]
         is_fixture = task == "in_scene_light"
-        for index, (label, control) in enumerate(variants, start=1):
-            progress_label = "  ".join(label.splitlines())
-            print(f"{task} {index}/{len(variants)}  {progress_label}", flush=True)
-            image = generate_tokenlight_image(
-                pipeline, schema, dtype, condition, task=task, control=control,
-                fixture_mask=mask if is_fixture else None, fixture_present=is_fixture,
-                **settings,
-            )
-            panels.append((image, label))
+        task_condition = fixture_condition if is_fixture and fixture_condition is not None else condition
+        panels = [(task_condition, "Input")]
+        offset = 0
+        while offset < len(variants):
+            chunk = variants[offset:offset + batch_size]
+            end = offset + len(chunk)
+            print(f"{task} {offset + 1}-{end}/{len(variants)} batch={len(chunk)}", flush=True)
+            try:
+                images = generate_tokenlight_batch(
+                    pipeline, dtype, task_condition,
+                    [schema.pack(task, control) for _, control in chunk],
+                    fixture_mask=mask if is_fixture else None, fixture_present=is_fixture,
+                    **settings,
+                )
+            except torch.cuda.OutOfMemoryError:
+                if len(chunk) == 1:
+                    raise
+                batch_size = len(chunk) // 2
+            else:
+                panels.extend((image, label) for image, (label, _) in zip(images, chunk, strict=True))
+                offset = end
+                if args.batch_size > 1 and torch.cuda.is_available():
+                    peak = torch.cuda.max_memory_reserved() / (1024 ** 3)
+                    print(f"{task} CUDA peak reserved {peak:.1f} GiB", flush=True)
+                continue
+            # Release the failed call's traceback before reclaiming CUDA memory.
+            torch.cuda.empty_cache()
+            print(f"{task} CUDA OOM, retrying with batch size {batch_size}", flush=True)
         destination = output / f"{task}.png"
         gt_panels = None
         if task != "add_light":

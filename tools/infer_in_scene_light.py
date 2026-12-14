@@ -1,21 +1,9 @@
 #!/usr/bin/env python3
-"""Sweep the in_scene_light task: a fixture added on top of a source image.
+"""Sweep in_scene_light for a rendered component or a standalone image.
 
-Component mode (a TokenLight component folder, or a file named ``ambient.exr``)
-uses the scene metadata and the fixture mask that training used:
-
-    source = ambient
-    target = ambient + max(fixture_on - dark, 0) * chroma * intensity
-
-``chroma`` is ``color / max(color)``, so the brightest channel is always 1 and
-``intensity`` is the only brightness knob.
-
-Wild mode (any other image, e.g. a photo) has no scene metadata, so the mask
-must be supplied with ``--mask path/to/mask.png``. The fixture control has no
-position field, so the mask alone defines where the fixture sits.
-
-Ground truth (``--reference``) needs the rendered fixture and dark EXRs, so it
-is only available in component mode without ``--mask``.
+Component mode reads the fixture mask from scene metadata. Checkpoint metadata
+selects the source and reference composition. Standalone images use --mask.
+Ground truth (--reference) uses the rendered fixture and dark passes.
 """
 
 from __future__ import annotations
@@ -55,6 +43,7 @@ from sweep_common import (  # noqa: E402
 from tokenlight_flux.config import load_config  # noqa: E402
 from tokenlight_flux.dataset import load_fixture_mask  # noqa: E402
 from tokenlight_flux.infer import generate_tokenlight_image, load_tokenlight_runtime  # noqa: E402
+from tokenlight_flux.radiometry import REC709_LUMINANCE, exr_luminance_weights, light_pass_gain  # noqa: E402
 
 
 MODE_CHOICES = ("intensity", "color")
@@ -172,12 +161,6 @@ def variant_control(variant: dict) -> dict:
     }
 
 
-def variant_target(ambient: np.ndarray, contribution: np.ndarray, variant: dict) -> np.ndarray:
-    """Ground truth exactly as TokenLightKontextDataset._compose builds it."""
-    color = np.asarray(variant["color"], dtype=np.float32)
-    return ambient + contribution * color[None, None, :] * variant["intensity"]
-
-
 def main() -> None:
     args = parse_args()
     config = load_config(args.config)
@@ -257,6 +240,19 @@ def main() -> None:
 
     mask = load_fixture_mask(mask_path, resolution)
     condition, source_preprocessing = source_from_path(image_path, resolution, exposure)
+    checkpoint = checkpoint_metadata(args.lora_directory.expanduser())
+    edit_lit_source = bool(checkpoint.get("fixture_edit_lit_source"))
+    if fixture_path is not None and (edit_lit_source or args.reference):
+        dark_path = resolve_asset_path(scene.get("dark") or "dark.exr", folder, dataset_root)
+        dark = read_linear_exr(dark_path)
+        contribution = np.maximum(read_linear_exr(fixture_path) - dark, 0.0)
+        if edit_lit_source:
+            condition = target_condition(dark + contribution, resolution, exposure)
+            source_preprocessing = "fixture_pass_plus_dark_exposure_reinhard"
+        if args.reference:
+            base = dark if edit_lit_source else read_linear_exr(image_path)
+            fallback = tuple(map(float, config["data"].get("light_luminance_weights", REC709_LUMINANCE)))
+            weights = exr_luminance_weights(fixture_path, fallback)
 
     pipeline, schema, dtype, model_path, lora_path = load_tokenlight_runtime(
         config, args.lora_directory, cpu_offload=args.cpu_offload
@@ -297,22 +293,12 @@ def main() -> None:
         rows.append(generated_row)
         row_labels.append(f"generated | {row_label}")
         if args.reference:
-            ambient = read_linear_exr(image_path)
-            dark_value = scene.get("dark")
-            dark_path = (
-                resolve_asset_path(dark_value, folder, dataset_root)
-                if dark_value
-                else folder / "dark.exr"
-            )
-            dark = read_linear_exr(dark_path)
-            contribution = np.maximum(read_linear_exr(fixture_path) - dark, 0.0)
             reference_row = [condition]
             for variant in variants:
-                reference_row.append(
-                    target_condition(
-                        variant_target(ambient, contribution, variant), resolution, exposure
-                    )
-                )
+                rgb = np.asarray(variant["color"], dtype=np.float32)
+                gain = light_pass_gain(contribution, rgb, weights, fixture_path)
+                target = base + contribution * (rgb * (gain * variant["intensity"]))
+                reference_row.append(target_condition(target, resolution, exposure))
             rows.append(reference_row)
             row_labels.append(f"target (training formula) | {row_label}")
 
@@ -323,7 +309,7 @@ def main() -> None:
         "wild_image": wild,
         "base_model": str(model_path),
         "lora": str(lora_path),
-        "checkpoint": checkpoint_metadata(lora_path),
+        "checkpoint": checkpoint,
         "input": str(image_path),
         "component": str(folder) if folder is not None else None,
         "scene_id": scene.get("id"),
@@ -334,9 +320,14 @@ def main() -> None:
         "fixture_mask_source": "argument" if mask_override else "metadata",
         "fixture_mask_mean": float(mask.mean()),
         "fixture_mask_coverage": float((mask > 0.5).float().mean()),
-        "source_formula": "ambient" if not wild else "wild image",
+        "source_formula": (
+            "dark + max(fixture_on - dark, 0)" if edit_lit_source else "ambient"
+        ) if fixture_path is not None else "provided image",
         "source_preprocessing": source_preprocessing,
-        "target_formula": "ambient + max(fixture_on - dark, 0) * chroma * intensity",
+        "target_formula": (
+            ("dark" if edit_lit_source else "ambient")
+            + " + max(fixture_on - dark, 0) * chroma * luminance_gain * intensity"
+        ),
         "color_normalisation": "color / max(color)",
         "out_of_range": {
             "fixture_intensity": outside_intensity,

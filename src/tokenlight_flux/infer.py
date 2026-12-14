@@ -279,29 +279,55 @@ def generate_tokenlight_packed(
     Training always packed exactly one task, so such a combination is an
     exploratory, out-of-distribution probe rather than a supported mode.
     """
+    return generate_tokenlight_batch(
+        pipeline, dtype, condition, [packed],
+        resolution=resolution, steps=steps, guidance_scale=guidance_scale, seed=seed,
+        cpu_offload=cpu_offload, fixture_mask=fixture_mask, fixture_present=fixture_present,
+    )[0]
+
+
+def generate_tokenlight_batch(
+    pipeline,
+    dtype: torch.dtype,
+    condition,
+    packed: Sequence[PackedLighting],
+    *,
+    resolution: int,
+    steps: int,
+    guidance_scale: float,
+    seed: int,
+    cpu_offload: bool = False,
+    fixture_mask: torch.Tensor | None = None,
+    fixture_present: bool = False,
+):
+    """Generate multiple controls for the same input image and fixture mask."""
+    batch_size = len(packed)
     generator_device = "cpu" if cpu_offload else "cuda"
-    generator = torch.Generator(device=generator_device).manual_seed(int(seed))
+    generators = [
+        torch.Generator(device=generator_device).manual_seed(int(seed))
+        for _ in packed
+    ]
     lighting_kwargs = {
-        "tokenlight_values": torch.from_numpy(packed.values)[None],
-        "tokenlight_known": torch.from_numpy(packed.known)[None],
-        "tokenlight_valid": torch.from_numpy(packed.valid)[None],
-        "tokenlight_task_ids": torch.tensor([packed.task_id], dtype=torch.long),
+        "tokenlight_values": torch.stack([torch.from_numpy(item.values) for item in packed]),
+        "tokenlight_known": torch.stack([torch.from_numpy(item.known) for item in packed]),
+        "tokenlight_valid": torch.stack([torch.from_numpy(item.valid) for item in packed]),
+        "tokenlight_task_ids": torch.tensor([item.task_id for item in packed], dtype=torch.long),
     }
-    if fixture_mask is None:
-        fixture_mask = torch.zeros(1, int(resolution), int(resolution), dtype=torch.float32)
     expected_mask_shape = (1, int(resolution), int(resolution))
+    if fixture_mask is None:
+        fixture_mask = torch.zeros(expected_mask_shape, dtype=torch.float32)
     if tuple(fixture_mask.shape) != expected_mask_shape:
         raise ValueError(
             f"fixture_mask must have shape {expected_mask_shape}, got "
             f"{tuple(fixture_mask.shape)}"
         )
-    lighting_kwargs["tokenlight_fixture_mask"] = fixture_mask[None]
-    lighting_kwargs["tokenlight_fixture_present"] = torch.tensor(
-        [bool(fixture_present)], dtype=torch.bool
+    lighting_kwargs["tokenlight_fixture_mask"] = fixture_mask[None].expand(batch_size, -1, -1, -1)
+    lighting_kwargs["tokenlight_fixture_present"] = torch.full(
+        (batch_size,), fixture_present, dtype=torch.bool
     )
     context_embeds, pooled_context, _ = make_text_free_condition(
         pipeline.transformer.transformer,
-        batch_size=1,
+        batch_size=batch_size,
         device=pipeline._execution_device,
         dtype=dtype,
     )
@@ -313,20 +339,19 @@ def generate_tokenlight_packed(
         height=int(resolution),
         num_inference_steps=int(steps),
         guidance_scale=float(guidance_scale),
-        generator=generator,
+        generator=generators[0] if batch_size == 1 else generators,
         joint_attention_kwargs=lighting_kwargs,
         **geometry_kwargs(int(resolution)),
     )
-    image = result.images[0]
-    size = getattr(image, "size", None)
-    if isinstance(size, tuple) and tuple(size) != (int(resolution), int(resolution)):
+    size = getattr(result.images[0], "size", None)
+    if isinstance(size, tuple) and size != (int(resolution), int(resolution)):
         warnings.warn(
-            f"generated image size {tuple(image.size)} differs from the configured "
+            f"generated image size {size} differs from the configured "
             f"resolution {(int(resolution), int(resolution))}; this diffusers version "
             "cannot hold the training geometry (needs max_area/_auto_resize support)",
             stacklevel=2,
         )
-    return image
+    return result.images
 
 
 def main(argv: Sequence[str] | None = None) -> None:

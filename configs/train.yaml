@@ -12,7 +12,7 @@ paths:
   output_root: /mnt/afs_fangwenqi/programs/Relight/checkpoint
   # Optional cache of generated condition/target PNGs and lighting metadata.
   composed_output_root: /mnt/afs_fangwenqi/data/composed_data
-  resume_checkpoint: /mnt/afs_fangwenqi/programs/Relight/checkpoint/flux_kontext_a100_8x_256/checkpoint-15000
+  resume_checkpoint: null
 
 data:
   resolution: 256
@@ -112,7 +112,7 @@ train:
   guidance_scale: 3.5
   vae_encode_mode: mode
   seed: 42
-  run_name: flux_kontext_a100_8x_256_20000
+  run_name: flux_kontext_a100_8x_256_in_scene_light_world_off
 
 infer:
   steps: 28

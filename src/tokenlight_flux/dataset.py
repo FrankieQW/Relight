@@ -89,7 +89,7 @@ class TokenLightKontextDataset(Dataset):
         composed_root = config["paths"].get("composed_output_root")
         # Separate exports when sampling settings or the manifest change.
         provenance = {
-            "format_version": 3,
+            "format_version": 4,
             "data": data,
             "model": config["model"],
             "dataset_root": str(self.root.resolve()),
@@ -353,7 +353,7 @@ class TokenLightKontextDataset(Dataset):
             lights: list[dict[str, float]] = []
             for component_index in ordered:
                 component = scene["point_lights"][component_index]
-                contribution, light = self._compose_light(
+                _, contribution, light = self._compose_light(
                     component["path"], dark, self.intensity_range, rng
                 )
                 target += contribution
@@ -378,10 +378,10 @@ class TokenLightKontextDataset(Dataset):
             (index for index, item in enumerate(self._fixtures(scene)) if item is fixture),
             selection,
         )
-        contribution, light = self._compose_light(
+        base_light, contribution, light = self._compose_light(
             fixture.get("path") or fixture.get("on"), dark, self.fixture_intensity_range, rng
         )
-        return ambient, ambient + contribution, {
+        return dark + base_light, dark + contribution, {
             **light,
             "fixture_mask": fixture.get("mask"),
             # Index into scene["in_scene_lights"], matching passes/irradiance naming.
@@ -395,7 +395,7 @@ class TokenLightKontextDataset(Dataset):
         dark: np.ndarray,
         intensity_range: tuple[float, float],
         rng: np.random.Generator,
-    ) -> tuple[np.ndarray, dict[str, float]]:
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
         path = self._resolve(value)
         color = light_chromaticity(rng.uniform(*self.color_range, size=3))
         contribution = np.maximum(self._read_linear(path) - dark, 0.0)
@@ -407,7 +407,7 @@ class TokenLightKontextDataset(Dataset):
             "intensity": float(rng.uniform(*intensity_range)),
             "luminance_gain": light_pass_gain(contribution, color, weights, path),
         }
-        return contribution * self._light_multiplier(control), control
+        return contribution, contribution * self._light_multiplier(control), control
 
     @staticmethod
     def _light_multiplier(control: dict[str, Any]) -> np.ndarray:
@@ -582,6 +582,12 @@ class TokenLightKontextDataset(Dataset):
                 radiance = np.maximum(radiance - dark, 0.0)
             return radiance / albedo
 
+        if task == "in_scene_light":
+            fixture_index = int(control["fixture_index"])
+            return E_of(
+                control["fixture_component"], f"fixture_{fixture_index:03d}"
+            ) * self._light_multiplier(control)
+
         e_ambient = E_of({"path": scene["ambient"]}, "ambient")
 
         if task == "ambient_scale":
@@ -603,10 +609,7 @@ class TokenLightKontextDataset(Dataset):
                 )
             return total
 
-        component = control["fixture_component"]
-        return e_ambient + E_of(
-            component, f"fixture_{int(control['fixture_index']):03d}"
-        ) * self._light_multiplier(control)
+        raise ValueError(f"unsupported task for irradiance: {task}")
 
     def _prepare_image(self, image: np.ndarray) -> np.ndarray:
         image = center_crop(np.maximum(image * self.exposure, 0.0))
